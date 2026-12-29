@@ -50,7 +50,10 @@ struct ConversationView: View {
                                         guard let tid = chat.threadId else { return }
                                         let summary = ThreadSummary(id: tid, title: chat.title, cwd: chat.cwd, updatedMs: 0, model: chat.model)
                                         model.openThread(summary, fork: true, turn: turnId)
-                                    } : nil
+                                    } : nil,
+                                    onReusePrompt: { text in
+                                        chat.draft = text
+                                    }
                                 )
                             }
 

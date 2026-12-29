@@ -218,24 +218,45 @@ struct CollaborationRoomView: View {
             Divider().opacity(0.5)
 
             if room.isRemote && model.connections[room.host] == nil {
+                let isConnecting = model.connectingSSHHosts.contains(room.host)
                 HStack(spacing: 8) {
-                    Image(systemName: "wifi.slash")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(MacTheme.dangerRed)
-                    Text("远端 SSH 主机「\(room.host)」当前未连接；内置及远端 CLI 智能体需要重连后才能运行（HTTP API 智能体仍可讨论）。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(MacTheme.textSecondary)
-                    Spacer()
-                    Button("连接 SSH…") {
-                        model.refreshConfiguredHosts()
-                        model.showRemoteSheet = true
+                    if isConnecting {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("正在自动连接远端 SSH 主机「\(room.host)」…")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(MacTheme.textSecondary)
+                        Spacer()
+                    } else {
+                        Image(systemName: "wifi.slash")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(MacTheme.editAmber)
+                        Text("远端 SSH 主机「\(room.host)」当前未连接；发消息时将自动重连，也可直接点按重连。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(MacTheme.textSecondary)
+                        Spacer()
+                        Button("立即重连") {
+                            Task {
+                                do {
+                                    _ = try await model.ensureRemoteConnected(host: room.host, persistHost: true)
+                                } catch {
+                                    model.globalError = "\(room.host) · \(error.localizedDescription)"
+                                }
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        Button("管理 SSH…") {
+                            model.refreshConfiguredHosts()
+                            model.showRemoteSheet = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 7)
-                .background(MacTheme.dangerRed.opacity(0.07))
+                .background(isConnecting ? MacTheme.subtleFill : MacTheme.editAmber.opacity(0.08))
                 Divider().opacity(0.45)
             }
 
@@ -256,6 +277,9 @@ struct CollaborationRoomView: View {
                                     onOpenFile: { path in model.openFileInInspector(path) },
                                     onHandoff: { target in
                                         model.handoffCollabMessage(msg, to: target, in: room.id)
+                                    },
+                                    onReusePrompt: { text in
+                                        model.collabDrafts[room.id] = text
                                     }
                                 )
                             }
@@ -671,6 +695,7 @@ private struct CollabMessageRow: View {
     let isRoomBusy: Bool
     let onOpenFile: (String) -> Void
     let onHandoff: (AgentProfile) -> Void
+    var onReusePrompt: ((String) -> Void)? = nil
 
     @State private var copied = false
     @State private var hovered = false
@@ -701,16 +726,45 @@ private struct CollabMessageRow: View {
                         }
                     }
 
-                    Text(message.text)
-                        .font(MacTheme.bodyFont)
-                        .lineSpacing(4)
-                        .foregroundStyle(MacTheme.textPrimary)
-                        .textSelection(.enabled)
+                    SelectableBubbleText(text: message.text)
                         .padding(.horizontal, 15)
                         .padding(.vertical, 10)
                         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.accentColor.opacity(0.11)))
                         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.accentColor.opacity(0.16), lineWidth: 0.75))
+
+                    HStack(spacing: 10) {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(message.text, forType: .string)
+                            copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                copied = false
+                            }
+                        } label: {
+                            Label(copied ? "已拷贝" : "拷贝", systemImage: copied ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 11))
+                                .foregroundStyle(copied ? MacTheme.connectedGreen : MacTheme.textTertiary)
+                                .pointingHandCursor()
+                        }
+                        .buttonStyle(.plain)
+
+                        if let onReusePrompt {
+                            Button {
+                                onReusePrompt(message.text)
+                            } label: {
+                                Label("填入输入框", systemImage: "arrow.uturn.left")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(MacTheme.textTertiary)
+                                    .pointingHandCursor()
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.trailing, 4)
+                    .opacity(hovered || copied ? 1 : 0.45)
+                    .animation(.easeOut(duration: 0.15), value: hovered)
                 }
+                .onHover { hovered = $0 }
             }
             .padding(.top, 4)
 

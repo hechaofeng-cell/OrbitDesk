@@ -22,6 +22,9 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var inspectorWidth: Double
     public var agyDataSource: AgyDataSource
     public var projectFilter: ProjectFilterPreferences
+    public var autoConnectSSHOnLaunch: Bool
+    public var savedSSHHosts: [String]
+    public var hasMigratedSSHAutoConnect: Bool
 
     public init(
         workspaceDirectory: String = AppPreferences.defaultWorkspaceDirectory(),
@@ -29,7 +32,10 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         keepRunningInBackground: Bool = true,
         inspectorWidth: Double = 520,
         agyDataSource: AgyDataSource = .all,
-        projectFilter: ProjectFilterPreferences = ProjectFilterPreferences()
+        projectFilter: ProjectFilterPreferences = ProjectFilterPreferences(),
+        autoConnectSSHOnLaunch: Bool = true,
+        savedSSHHosts: [String] = [],
+        hasMigratedSSHAutoConnect: Bool = false
     ) {
         self.workspaceDirectory = workspaceDirectory
         self.appearance = appearance
@@ -37,6 +43,9 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.inspectorWidth = inspectorWidth
         self.agyDataSource = agyDataSource
         self.projectFilter = projectFilter
+        self.autoConnectSSHOnLaunch = autoConnectSSHOnLaunch
+        self.savedSSHHosts = savedSSHHosts
+        self.hasMigratedSSHAutoConnect = hasMigratedSSHAutoConnect
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -46,6 +55,9 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case inspectorWidth
         case agyDataSource
         case projectFilter
+        case autoConnectSSHOnLaunch
+        case savedSSHHosts
+        case hasMigratedSSHAutoConnect
     }
 
     public init(from decoder: Decoder) throws {
@@ -56,6 +68,9 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.inspectorWidth = try c.decodeIfPresent(Double.self, forKey: .inspectorWidth) ?? 520
         self.agyDataSource = try c.decodeIfPresent(AgyDataSource.self, forKey: .agyDataSource) ?? .all
         self.projectFilter = try c.decodeIfPresent(ProjectFilterPreferences.self, forKey: .projectFilter) ?? ProjectFilterPreferences()
+        self.autoConnectSSHOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoConnectSSHOnLaunch) ?? true
+        self.savedSSHHosts = try c.decodeIfPresent([String].self, forKey: .savedSSHHosts) ?? []
+        self.hasMigratedSSHAutoConnect = try c.decodeIfPresent(Bool.self, forKey: .hasMigratedSSHAutoConnect) ?? false
     }
 
     public static func defaultWorkspaceDirectory() -> String {

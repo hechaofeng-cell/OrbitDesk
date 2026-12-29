@@ -141,11 +141,20 @@ struct SidebarView: View {
                     SidebarActionRow(icon: "folder.badge.plus", title: model.target.isRemote ? "打开远端项目…" : "打开本机项目…", shortcut: "⌘O") {
                         model.chooseLocalProject()
                     }
+                    let sshTitle: String = {
+                        if !model.connections.isEmpty {
+                            return "远程 SSH（已连 \(model.connections.count) 台）"
+                        }
+                        if !model.connectingSSHHosts.isEmpty {
+                            return "正在自动连接 SSH…"
+                        }
+                        return "连接远程 SSH…"
+                    }()
                     SidebarActionRow(
                         icon: "server.rack",
-                        title: model.connections.isEmpty ? "连接远程 SSH…" : "远程 SSH（已连 \(model.connections.count) 台）",
+                        title: sshTitle,
                         shortcut: "⇧⌘R",
-                        accentDot: model.connections.isEmpty ? nil : MacTheme.connectedGreen
+                        accentDot: !model.connections.isEmpty ? MacTheme.connectedGreen : (!model.connectingSSHHosts.isEmpty ? MacTheme.editAmber : nil)
                     ) {
                         model.refreshConfiguredHosts()
                         model.showRemoteSheet = true
@@ -373,8 +382,9 @@ private struct EnvironmentTreeSection: View {
                             .frame(width: 10)
 
                         if envTarget.isRemote {
+                            let isConnecting = model.connectingSSHHosts.contains(envTarget.host)
                             Circle()
-                                .fill(isRemoteConnected ? MacTheme.connectedGreen : MacTheme.dangerRed)
+                                .fill(isRemoteConnected ? MacTheme.connectedGreen : (isConnecting ? MacTheme.editAmber : MacTheme.dangerRed))
                                 .frame(width: 6.5, height: 6.5)
                             Text("SSH · \(envTarget.host)")
                                 .font(.system(size: 11.5, weight: .semibold))
@@ -453,23 +463,45 @@ private struct EnvironmentTreeSection: View {
 
             if !isCollapsed {
                 if envTarget.isRemote && !isRemoteConnected {
-                    Button {
-                        model.showRemoteSheet = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "wifi.slash")
-                            Text("已断开 · 点按重连 \(envTarget.host)")
+                    let isConnecting = model.connectingSSHHosts.contains(envTarget.host)
+                    if isConnecting {
+                        HStack(spacing: 7) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("正在自动连接 \(envTarget.host)…")
                         }
                         .font(.system(size: 11.5))
-                        .foregroundStyle(MacTheme.dangerRed)
+                        .foregroundStyle(MacTheme.textSecondary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(MacTheme.dangerRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                        .background(MacTheme.subtleFill, in: RoundedRectangle(cornerRadius: 7))
+                        .padding(.horizontal, 10)
+                    } else {
+                        Button {
+                            Task {
+                                do {
+                                    _ = try await model.ensureRemoteConnected(host: envTarget.host, persistHost: true)
+                                } catch {
+                                    model.globalError = "\(envTarget.host) · \(error.localizedDescription)"
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "wifi.slash")
+                                Text("已断开 · 点按立即重连 \(envTarget.host)")
+                            }
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(MacTheme.dangerRed)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(MacTheme.dangerRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                        }
+                        .buttonStyle(.plain)
+                        .pointingHandCursor()
+                        .padding(.horizontal, 10)
                     }
-                    .buttonStyle(.plain)
-                    .pointingHandCursor()
-                    .padding(.horizontal, 10)
                 }
 
                 if !workspace.listError.isEmpty {

@@ -431,8 +431,14 @@ extension AppModel {
                 switch profile.protocolKind {
                 case .codex, .agy:
                     if let builtIn = profile.builtInAgentKind {
+                        if connections[roomSnapshot.host] == nil,
+                           let rIdx = collabRooms.firstIndex(where: { $0.id == roomId }),
+                           let mIdx = collabRooms[rIdx].messages.firstIndex(where: { $0.id == replyMsgId }) {
+                            collabRooms[rIdx].messages[mIdx].status = "正在连接 SSH"
+                        }
+                        let info = try await ensureRemoteConnected(host: roomSnapshot.host, persistHost: true)
                         socket = try await remoteManager.socket(for: roomSnapshot.host)
-                        remoteBin = connections[roomSnapshot.host]?.binaryPath(for: builtIn)
+                        remoteBin = info.binaryPath(for: builtIn)
                     }
                 case .openAICompatible:
                     // OpenAI-compatible HTTP API (Ollama / DeepSeek / OpenRouter / etc.) runs via local HTTP
@@ -442,6 +448,12 @@ extension AppModel {
                     guard profile.supportsRemoteSSH else {
                         throw CoreError("\(profile.name) 未开启远端 SSH 执行，请在「设置 → 智能体与插件」勾选「允许在远端 SSH 主机执行」。")
                     }
+                    if connections[roomSnapshot.host] == nil,
+                       let rIdx = collabRooms.firstIndex(where: { $0.id == roomId }),
+                       let mIdx = collabRooms[rIdx].messages.firstIndex(where: { $0.id == replyMsgId }) {
+                        collabRooms[rIdx].messages[mIdx].status = "正在连接 SSH"
+                    }
+                    _ = try await ensureRemoteConnected(host: roomSnapshot.host, persistHost: true)
                     socket = try await remoteManager.socket(for: roomSnapshot.host)
                 }
             }

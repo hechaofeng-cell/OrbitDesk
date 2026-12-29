@@ -41,6 +41,7 @@ struct TranscriptListView: View {
     let messages: [ChatMessage]
     let onOpenFile: (String) -> Void
     let onForkTurn: ((String) -> Void)?
+    var onReusePrompt: ((String) -> Void)? = nil
 
     var body: some View {
         let rows = TranscriptRow.group(messages)
@@ -52,7 +53,7 @@ struct TranscriptListView: View {
                 case .message(let msg):
                     switch msg.role {
                     case .user:
-                        UserBubbleView(text: msg.text)
+                        UserBubbleView(text: msg.text, onReusePrompt: onReusePrompt)
                     case .assistant:
                         AssistantTurnView(
                             text: msg.text,
@@ -78,27 +79,143 @@ struct TranscriptListView: View {
     }
 }
 
+/// Native AppKit read-only NSTextView for reliable macOS drag-selection (I-beam cursor,
+/// character/word/paragraph selection, ⌘C, and context menu) inside SwiftUI ScrollViews.
+struct SelectableBubbleText: NSViewRepresentable {
+    let text: String
+    var font: NSFont = .systemFont(ofSize: 14, weight: .regular)
+    var lineSpacing: CGFloat = 4
+    var textColor: NSColor = .labelColor
+
+    func makeNSView(context: Context) -> NSTextView {
+        let tv = NSTextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.drawsBackground = false
+        tv.isRichText = false
+        tv.importsGraphics = false
+        tv.allowsUndo = false
+        tv.isAutomaticLinkDetectionEnabled = false
+        tv.isAutomaticDataDetectionEnabled = false
+        tv.isHorizontallyResizable = false
+        tv.isVerticallyResizable = false
+        tv.textContainerInset = .zero
+        tv.textContainer?.lineFragmentPadding = 0
+        tv.textContainer?.lineBreakMode = .byWordWrapping
+        tv.textContainer?.widthTracksTextView = true
+        tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tv.setContentHuggingPriority(.required, for: .vertical)
+        tv.textStorage?.setAttributedString(makeAttributedString())
+        return tv
+    }
+
+    func updateNSView(_ nsView: NSTextView, context: Context) {
+        if nsView.string != text {
+            nsView.textStorage?.setAttributedString(makeAttributedString())
+        } else {
+            nsView.textColor = textColor
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSTextView, context: Context) -> CGSize? {
+        let maxWidth: CGFloat
+        if let w = proposal.width, w.isFinite, w > 0 {
+            maxWidth = max(w, 24)
+        } else {
+            maxWidth = 540
+        }
+        return Self.measure(attributed: makeAttributedString(), maxWidth: maxWidth)
+    }
+
+    private func makeAttributedString() -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = lineSpacing
+        paragraph.lineBreakMode = .byWordWrapping
+        return NSAttributedString(
+            string: text,
+            attributes: [
+                .font: font,
+                .foregroundColor: textColor,
+                .paragraphStyle: paragraph
+            ]
+        )
+    }
+
+    private static func measure(attributed: NSAttributedString, maxWidth: CGFloat) -> CGSize {
+        let storage = NSTextStorage(attributedString: attributed)
+        let layoutManager = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: maxWidth, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.lineBreakMode = .byWordWrapping
+        layoutManager.addTextContainer(container)
+        storage.addLayoutManager(layoutManager)
+        layoutManager.ensureLayout(for: container)
+        let used = layoutManager.usedRect(for: container)
+        let extra = layoutManager.extraLineFragmentRect
+        let measuredHeight = max(used.height, extra.height > 0 ? extra.maxY : 0)
+        return CGSize(
+            width: min(maxWidth, ceil(used.width) + 2),
+            height: max(ceil(measuredHeight), 20)
+        )
+    }
+}
+
 private struct UserBubbleView: View {
     let text: String
+    var onReusePrompt: ((String) -> Void)? = nil
+
+    @State private var hovered = false
+    @State private var copied = false
 
     var body: some View {
         HStack {
             Spacer(minLength: 72)
-            Text(text)
-                .font(MacTheme.bodyFont)
-                .lineSpacing(4)
-                .foregroundStyle(MacTheme.textPrimary)
-                .textSelection(.enabled)
-                .padding(.horizontal, 15)
-                .padding(.vertical, 10)
-                .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.11))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(Color.accentColor.opacity(0.16), lineWidth: 0.75)
-                )
+            VStack(alignment: .trailing, spacing: 5) {
+                SelectableBubbleText(text: text)
+                    .padding(.horizontal, 15)
+                    .padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.11))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(Color.accentColor.opacity(0.16), lineWidth: 0.75)
+                    )
+
+                HStack(spacing: 10) {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            copied = false
+                        }
+                    } label: {
+                        Label(copied ? "已拷贝" : "拷贝", systemImage: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11))
+                            .foregroundStyle(copied ? MacTheme.connectedGreen : MacTheme.textTertiary)
+                            .pointingHandCursor()
+                    }
+                    .buttonStyle(.plain)
+
+                    if let onReusePrompt {
+                        Button {
+                            onReusePrompt(text)
+                        } label: {
+                            Label("填入输入框", systemImage: "arrow.uturn.left")
+                                .font(.system(size: 11))
+                                .foregroundStyle(MacTheme.textTertiary)
+                                .pointingHandCursor()
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.trailing, 4)
+                .opacity(hovered || copied ? 1 : 0.45)
+                .animation(.easeOut(duration: 0.15), value: hovered)
+            }
+            .onHover { hovered = $0 }
         }
         .padding(.top, 6)
     }

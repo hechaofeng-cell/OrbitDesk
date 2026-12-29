@@ -156,5 +156,18 @@ struct ProjectFilterTests {
         #expect(decoded.projectFilter.hideMissingDirectories == true)
         #expect(decoded.projectFilter.pinnedProjects.isEmpty)
         #expect(decoded.projectFilter.hiddenProjects.isEmpty)
+        #expect(decoded.autoConnectSSHOnLaunch == true)
+        #expect(decoded.savedSSHHosts.isEmpty)
+        #expect(decoded.hasMigratedSSHAutoConnect == false)
+
+        var updated = decoded
+        updated.savedSSHHosts = ["dev-server", "10.0.0.2"]
+        updated.autoConnectSSHOnLaunch = false
+        updated.hasMigratedSSHAutoConnect = true
+        let encoded = try JSONEncoder().encode(updated)
+        let roundTripped = try JSONDecoder().decode(AppPreferences.self, from: encoded)
+        #expect(roundTripped.savedSSHHosts == ["dev-server", "10.0.0.2"])
+        #expect(roundTripped.autoConnectSSHOnLaunch == false)
+        #expect(roundTripped.hasMigratedSSHAutoConnect == true)
     }
 }

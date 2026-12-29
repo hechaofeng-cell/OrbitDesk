@@ -51,6 +51,19 @@ struct SettingsView: View {
                 set: { keep in model.updatePreferences { $0.keepRunningInBackground = keep } }
             ))
 
+            VStack(alignment: .leading, spacing: 3) {
+                Toggle("启动时自动连接上次的远程 SSH 主机", isOn: Binding(
+                    get: { model.preferences.autoConnectSSHOnLaunch },
+                    set: { enabled in model.updatePreferences { $0.autoConnectSSHOnLaunch = enabled } }
+                ))
+                if !model.preferences.savedSSHHosts.isEmpty {
+                    Text("已记住：\(model.preferences.savedSSHHosts.joined(separator: "、"))（断开连接后自动移出）")
+                        .font(.system(size: 11))
+                        .foregroundStyle(MacTheme.textTertiary)
+                        .padding(.leading, 20)
+                }
+            }
+
             LabeledContent("本地数据目录") {
                 HStack(spacing: 6) {
                     Text(model.preferences.workspaceDirectory.abbreviatedHomePath)

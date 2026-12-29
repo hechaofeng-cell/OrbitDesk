@@ -176,6 +176,8 @@ final class AppModel {
     var target: AgentTarget = AgentTarget(agent: .codex, host: "")
     var workspaces: [AgentTarget: TargetWorkspace] = [:]
     var connections: [String: RemoteInfo] = [:]
+    var connectingSSHHosts: Set<String> = []
+    var autoConnectErrors: [String: String] = [:]
     var globalError: String = ""
 
     var showRemoteSheet: Bool = false
@@ -255,14 +257,14 @@ final class AppModel {
         return ws
     }
 
-    /// Returns all active environments (Local Mac + connected SSH hosts) for the current agent to render in one unified tree.
+    /// Returns all active environments (Local Mac + connected/connecting SSH hosts) for the current agent to render in one unified tree.
     var unifiedTargetsForCurrentAgent: [AgentTarget] {
         var list = [AgentTarget(agent: target.agent, host: "")]
-        let connectedHosts = connections.keys.sorted()
-        for host in connectedHosts {
+        let activeHosts = Set(connections.keys).union(connectingSSHHosts).sorted()
+        for host in activeHosts {
             list.append(AgentTarget(agent: target.agent, host: host))
         }
-        if target.isRemote && !connectedHosts.contains(target.host) {
+        if target.isRemote && !activeHosts.contains(target.host) {
             list.append(target)
         }
         return list
@@ -308,6 +310,7 @@ final class AppModel {
         hydrateWorkspaceFromCache(for: target)
         reloadWorkbenchData()
         Task { await loadThreads(for: target, more: false, force: false) }
+        autoConnectSavedSSHHostsOnLaunch()
     }
 
     // MARK: - Local Knowledge Notes, Todos & ZIP Backup
@@ -910,15 +913,113 @@ final class AppModel {
 
     // MARK: - SSH Connection & Remote Browsing
 
+    func rememberSSHHost(_ host: String) {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !preferences.savedSSHHosts.contains(trimmed) {
+            updatePreferences {
+                $0.savedSSHHosts.append(trimmed)
+                $0.hasMigratedSSHAutoConnect = true
+            }
+        }
+    }
+
+    func forgetSSHHost(_ host: String) {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if preferences.savedSSHHosts.contains(trimmed) || !preferences.hasMigratedSSHAutoConnect {
+            updatePreferences {
+                $0.savedSSHHosts.removeAll { $0 == trimmed }
+                $0.hasMigratedSSHAutoConnect = true
+            }
+        }
+    }
+
+    func autoConnectSavedSSHHostsOnLaunch() {
+        guard preferences.autoConnectSSHOnLaunch else { return }
+        // One-time migration: seed remembered SSH hosts from existing remote collaboration rooms
+        // so existing remote rooms auto-connect immediately on first launch after upgrade.
+        if !preferences.hasMigratedSSHAutoConnect {
+            var seeded = preferences.savedSSHHosts
+            for room in collabRooms where !room.host.isEmpty && !seeded.contains(room.host) {
+                seeded.append(room.host)
+            }
+            updatePreferences {
+                $0.savedSSHHosts = seeded
+                $0.hasMigratedSSHAutoConnect = true
+            }
+        }
+
+        let hosts = preferences.savedSSHHosts.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !hosts.isEmpty else { return }
+        for host in hosts {
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    _ = try await self.ensureRemoteConnected(host: host, persistHost: false)
+                } catch {
+                    // Stay quiet on startup if user is away from LAN; keep error for tooltip/sheet inspection.
+                    self.autoConnectErrors[host] = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    /// Ensures the given SSH host is connected (reusing an existing master socket or coalescing an in-flight handshake)
+    /// without stealing the user's current active tab or workspace focus.
+    @discardableResult
+    func ensureRemoteConnected(host: String, persistHost: Bool = false) async throws -> RemoteInfo {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw CoreError("未指定远端 SSH 主机。")
+        }
+        if let existing = connections[trimmed],
+           (try? await remoteManager.socket(for: trimmed)) != nil {
+            if persistHost { rememberSSHHost(trimmed) }
+            return existing
+        }
+
+        connectingSSHHosts.insert(trimmed)
+        defer { connectingSSHHosts.remove(trimmed) }
+
+        let info = try await remoteManager.connect(host: trimmed)
+        connections[trimmed] = info
+        autoConnectErrors.removeValue(forKey: trimmed)
+        if persistHost {
+            rememberSSHHost(trimmed)
+        }
+
+        // Pre-hydrate and load threads for the current agent in the background
+        let remoteTarget = AgentTarget(agent: target.agent, host: trimmed)
+        if workspaces[remoteTarget] == nil {
+            workspaces[remoteTarget] = TargetWorkspace(target: remoteTarget, defaultProject: "")
+        }
+        _ = hydrateWorkspaceFromCache(for: remoteTarget)
+        Task { await loadThreads(for: remoteTarget, more: false, force: false) }
+        return info
+    }
+
+    func ensureRemoteSocket(for host: String) async throws -> String {
+        if let sock = try? await remoteManager.socket(for: host), connections[host] != nil {
+            return sock
+        }
+        _ = try await ensureRemoteConnected(host: host, persistHost: false)
+        return try await remoteManager.socket(for: host)
+    }
+
     func connectRemote(host: String) async throws -> RemoteInfo {
-        let info = try await remoteManager.connect(host: host)
-        connections[host] = info
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        connectingSSHHosts.insert(trimmed)
+        defer { connectingSSHHosts.remove(trimmed) }
+        let info = try await remoteManager.connect(host: trimmed)
+        connections[trimmed] = info
+        autoConnectErrors.removeValue(forKey: trimmed)
+        rememberSSHHost(trimmed)
         let preferredAgent: AgentKind = info.supports(target.agent)
             ? target.agent
             : (info.codex ? .codex : (info.agy ? .agy : target.agent))
         showRemoteSheet = false
         globalError = ""
-        let nextTarget = AgentTarget(agent: preferredAgent, host: host)
+        let nextTarget = AgentTarget(agent: preferredAgent, host: trimmed)
         target = nextTarget
         if workspaces[nextTarget] == nil {
             workspaces[nextTarget] = TargetWorkspace(target: nextTarget, defaultProject: "")
@@ -932,11 +1033,12 @@ final class AppModel {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "断开 \(host) 的远程连接？"
-        alert.informativeText = "这将停止该主机上正在进行的请求，未发送草稿会保留在当前窗口中。"
+        alert.informativeText = "这将停止该主机上正在进行的请求，并取消下次启动时自动重连该主机。"
         alert.addButton(withTitle: "断开连接")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
+        forgetSSHHost(host)
         for (key, sessionHost) in sessionHosts where sessionHost == host {
             activeSessions[key]?.close(reason: "已取消")
         }
@@ -945,6 +1047,7 @@ final class AppModel {
             await remoteManager.disconnect(host: host)
         }
         connections.removeValue(forKey: host)
+        connectingSSHHosts.remove(host)
         showRemoteSheet = false
         if target.host == host {
             switchTarget(AgentTarget(agent: .codex, host: ""))
@@ -1595,7 +1698,7 @@ final class AppModel {
         let knownHosts: [String]
         let remoteBin: String?
         if req.target.isRemote {
-            socket = try await remoteManager.socket(for: req.target.host)
+            socket = try await ensureRemoteSocket(for: req.target.host)
             knownHosts = [req.target.host]
             remoteBin = connections[req.target.host]?.binaryPath(for: req.target.agent)
         } else {
@@ -1623,7 +1726,7 @@ final class AppModel {
         let knownHosts: [String]
         let remoteBin: String?
         if req.target.isRemote {
-            socket = try await remoteManager.socket(for: req.target.host)
+            socket = try await ensureRemoteSocket(for: req.target.host)
             knownHosts = [req.target.host]
             remoteBin = connections[req.target.host]?.binaryPath(for: req.target.agent)
         } else {
@@ -1799,7 +1902,7 @@ final class AppModel {
             throw CoreError("请先打开该项目。")
         }
         if !req.host.isEmpty {
-            let sock = try await remoteManager.socket(for: req.host)
+            let sock = try await ensureRemoteSocket(for: req.host)
             return try await ProjectFileService.previewRemote(req, socket: sock)
         }
         return try await Task.detached(priority: .userInitiated) {
@@ -1811,7 +1914,7 @@ final class AppModel {
         guard isRootGranted(host: req.host, cwd: req.cwd) else {
             throw CoreError("请先打开该项目。")
         }
-        let sock: String? = req.host.isEmpty ? nil : try await remoteManager.socket(for: req.host)
+        let sock: String? = req.host.isEmpty ? nil : try await ensureRemoteSocket(for: req.host)
         return try await ProjectFileService.saveProjectFile(req, bytes: bytes, socket: sock)
     }
 
