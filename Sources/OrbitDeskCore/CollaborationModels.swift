@@ -15,6 +15,7 @@ public struct CollabMessage: Identifiable, Codable, Hashable, Sendable {
     public var text: String
     public var tools: [String]
     public var files: [String]
+    public var attachments: [AttachmentSummary]
     public var mentionedProfileIds: [String]
     public var status: String
     public var error: String?
@@ -29,6 +30,7 @@ public struct CollabMessage: Identifiable, Codable, Hashable, Sendable {
         text: String = "",
         tools: [String] = [],
         files: [String] = [],
+        attachments: [AttachmentSummary] = [],
         mentionedProfileIds: [String] = [],
         status: String = "",
         error: String? = nil,
@@ -42,10 +44,32 @@ public struct CollabMessage: Identifiable, Codable, Hashable, Sendable {
         self.text = text
         self.tools = tools
         self.files = files
+        self.attachments = attachments
         self.mentionedProfileIds = mentionedProfileIds
         self.status = status
         self.error = error
         self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, senderType, agentProfileId, senderName, accentColorHex, text, tools, files, attachments, mentionedProfileIds, status, error, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.senderType = try c.decode(SenderType.self, forKey: .senderType)
+        self.agentProfileId = try c.decodeIfPresent(String.self, forKey: .agentProfileId)
+        self.senderName = try c.decodeIfPresent(String.self, forKey: .senderName) ?? ""
+        self.accentColorHex = try c.decodeIfPresent(String.self, forKey: .accentColorHex)
+        self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.tools = try c.decodeIfPresent([String].self, forKey: .tools) ?? []
+        self.files = try c.decodeIfPresent([String].self, forKey: .files) ?? []
+        self.attachments = try c.decodeIfPresent([AttachmentSummary].self, forKey: .attachments) ?? []
+        self.mentionedProfileIds = try c.decodeIfPresent([String].self, forKey: .mentionedProfileIds) ?? []
+        self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? ""
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
     }
 
     public var isStreaming: Bool {
@@ -297,7 +321,10 @@ public enum CollabPromptBuilder {
             let body = msg.text.count > maxMessageExcerptChars
                 ? String(msg.text.prefix(maxMessageExcerptChars)) + "\n…（已截断）"
                 : msg.text
-            let block = "[\(speaker)]：\n\(body)"
+            let attNote = msg.attachments.isEmpty
+                ? ""
+                : "\n（附带文件：\(msg.attachments.map(\.name).joined(separator: "、"))）"
+            let block = "[\(speaker)]：\n\(body)\(attNote)"
             if totalChars + block.count > maxContextChars && !transcriptBlocks.isEmpty {
                 break
             }

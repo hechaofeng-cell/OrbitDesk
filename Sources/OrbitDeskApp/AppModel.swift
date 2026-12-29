@@ -47,6 +47,7 @@ final class ChatState: Identifiable {
     var cwd: String
     var title: String
     var draft: String = ""
+    var pendingAttachments: [PromptAttachment] = []
     var messages: [ChatMessage] = []
     var status: String = ""
     var activeRunKey: String?
@@ -196,6 +197,7 @@ final class AppModel {
     var noteFilterText: String = ""
     var noteSelectedFolder: String?
 
+    let reminders = ReminderSync()
     var todos: [TodoItem] = []
     var selectedTodoId: UUID?
     var todoFilter: TodoSmartFilter = .active
@@ -207,6 +209,7 @@ final class AppModel {
     var collabRooms: [CollabRoom] = []
     var selectedCollabRoomId: UUID?
     var collabDrafts: [UUID: String] = [:]
+    var collabPendingAttachments: [UUID: [PromptAttachment]] = [:]
     var collabInspectorStates: [UUID: ChatState] = [:]
     var collabRunningAgents: [UUID: Set<String>] = [:]
     var collabRunningTasks: [UUID: Task<Void, Never>] = [:]
@@ -323,6 +326,7 @@ final class AppModel {
                 let loadedTodos = try WorkbenchStorage.loadTodos(workspacePath: dir)
                 await MainActor.run {
                     guard let self else { return }
+                    guard self.preferences.workspaceDirectory == dir else { return }
                     self.notes = loadedNotes
                     if let sel = self.selectedNotePath, !loadedNotes.contains(where: { $0.relativePath == sel }) {
                         self.selectedNotePath = loadedNotes.first?.relativePath
@@ -330,6 +334,7 @@ final class AppModel {
                         self.selectedNotePath = loadedNotes.first?.relativePath
                     }
                     self.todos = loadedTodos
+                    self.reminders.attach(self)
                     if let sel = self.selectedTodoId, !loadedTodos.contains(where: { $0.id == sel }) {
                         self.selectedTodoId = loadedTodos.first?.id
                     }
@@ -554,6 +559,7 @@ final class AppModel {
     private func persistTodos() {
         do {
             try WorkbenchStorage.saveTodos(todos, workspacePath: preferences.workspaceDirectory)
+            reminders.schedule()
         } catch {
             globalError = "保存待办失败：\(error.localizedDescription)"
         }
@@ -890,24 +896,110 @@ final class AppModel {
     }
 
     func handleDroppedURLs(_ urls: [URL]) {
-        guard !target.isRemote, let first = urls.first else { return }
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir) else { return }
-        if isDir.boolValue {
-            grantRoot(host: "", cwd: first.path)
-            startNewChat(in: first.path)
-        } else {
-            let parent = first.deletingLastPathComponent().path
-            let ws = currentWorkspace
-            let chat = ws.currentChat
-            if !chat.cwd.isEmpty && first.path.hasPrefix(chat.cwd + "/") {
-                let rel = String(first.path.dropFirst(chat.cwd.count + 1))
-                openFileInInspector(rel)
-            } else {
-                grantRoot(host: "", cwd: parent)
-                startNewChat(in: parent)
-                openFileInInspector(first.lastPathComponent)
+        guard !urls.isEmpty else { return }
+        if !target.isRemote && urls.count == 1, let first = urls.first {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir), isDir.boolValue {
+                grantRoot(host: "", cwd: first.path)
+                startNewChat(in: first.path)
+                return
             }
+        }
+        attachFilesToCurrentChat(urls)
+    }
+
+    // MARK: - In-Memory File & Image Attachments (Zero Remote Disk Writes)
+
+    func attachFilesToCurrentChat(_ urls: [URL]) {
+        let chat = currentWorkspace.currentChat
+        var added = 0
+        var lastError = ""
+        for url in urls {
+            do {
+                let att = try PromptAttachmentLoader.load(from: url)
+                chat.pendingAttachments.append(att)
+                added += 1
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+        if added > 0 {
+            statusBanner = "已添加 \(added) 个附件（不写入远端磁盘）"
+        }
+        if !lastError.isEmpty {
+            globalError = lastError
+        }
+    }
+
+    func attachImageToCurrentChat(_ image: NSImage) {
+        do {
+            let idx = currentWorkspace.currentChat.pendingAttachments.filter { $0.kind == .image }.count + 1
+            let att = try PromptAttachmentLoader.loadFromImage(image, suggestedName: "剪贴板图片-\(idx).png")
+            currentWorkspace.currentChat.pendingAttachments.append(att)
+            statusBanner = "已粘贴图片附件（\(att.detailLabel)）"
+        } catch {
+            globalError = error.localizedDescription
+        }
+    }
+
+    func removeAttachmentFromCurrentChat(_ id: UUID) {
+        currentWorkspace.currentChat.pendingAttachments.removeAll { $0.id == id }
+    }
+
+    func chooseAttachmentsForCurrentChat() {
+        let panel = NSOpenPanel()
+        panel.title = "添加附件（仅随消息内联发送，不保存到远端）"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            attachFilesToCurrentChat(panel.urls)
+        }
+    }
+
+    func attachFilesToCollabRoom(_ urls: [URL], roomId: UUID) {
+        var added = 0
+        var lastError = ""
+        for url in urls {
+            do {
+                let att = try PromptAttachmentLoader.load(from: url)
+                collabPendingAttachments[roomId, default: []].append(att)
+                added += 1
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+        if added > 0 {
+            statusBanner = "已为协作室添加 \(added) 个附件（不写入远端磁盘）"
+        }
+        if !lastError.isEmpty {
+            globalError = lastError
+        }
+    }
+
+    func attachImageToCollabRoom(_ image: NSImage, roomId: UUID) {
+        do {
+            let existingCount = (collabPendingAttachments[roomId] ?? []).filter { $0.kind == .image }.count
+            let att = try PromptAttachmentLoader.loadFromImage(image, suggestedName: "剪贴板图片-\(existingCount + 1).png")
+            collabPendingAttachments[roomId, default: []].append(att)
+            statusBanner = "已粘贴图片附件（\(att.detailLabel)）"
+        } catch {
+            globalError = error.localizedDescription
+        }
+    }
+
+    func removeAttachmentFromCollabRoom(_ id: UUID, roomId: UUID) {
+        collabPendingAttachments[roomId]?.removeAll { $0.id == id }
+    }
+
+    func chooseAttachmentsForCollabRoom(_ roomId: UUID) {
+        let panel = NSOpenPanel()
+        panel.title = "为协作室添加附件（仅随消息内联发送，不保存到远端）"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            attachFilesToCollabRoom(panel.urls, roomId: roomId)
         }
     }
 
@@ -1374,24 +1466,23 @@ final class AppModel {
         let ws = currentWorkspace
         let chat = ws.currentChat
         let text = chat.draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isCurrentTargetOffline {
-            showRemoteSheet = true
-            return
-        }
-        guard !text.isEmpty, !chat.isBusy, !chat.cwd.isEmpty, !ws.showArchived else { return }
+        let attachments = chat.pendingAttachments
+        guard (!text.isEmpty || !attachments.isEmpty), !chat.isBusy, !chat.cwd.isEmpty, !ws.showArchived else { return }
 
         let runKey = UUID().uuidString
         let tgt = target
         let dataDir = chat.sourceDataDir ?? defaultAgyWriteDir(for: tgt.host)
+        let displayTitle = !text.isEmpty ? text : (attachments.first?.name ?? "附件对话")
         chat.sourceDataDir = dataDir
         chat.draft = ""
+        chat.pendingAttachments = []
         chat.activeRunKey = runKey
-        chat.status = "连接中"
+        chat.status = isCurrentTargetOffline ? "正在连接 SSH" : "连接中"
         chat.error = ""
         if chat.threadId == nil {
-            chat.title = String(text.prefix(65))
+            chat.title = String(displayTitle.prefix(65))
         }
-        chat.messages.append(ChatMessage(role: .user, text: text))
+        chat.messages.append(ChatMessage(role: .user, text: text, attachments: attachments.map(\.summary)))
 
         Task {
             do {
@@ -1405,7 +1496,8 @@ final class AppModel {
                             message: text,
                             permissionMode: chat.permissionMode,
                             model: chat.overrideModel,
-                            effort: chat.effort
+                            effort: chat.effort,
+                            attachments: attachments
                         ),
                         agyDataDir: dataDir
                     )
@@ -1414,6 +1506,9 @@ final class AppModel {
                 chat.error = error.localizedDescription
                 if chat.draft.isEmpty {
                     chat.draft = text
+                }
+                if chat.pendingAttachments.isEmpty && !attachments.isEmpty {
+                    chat.pendingAttachments = attachments
                 }
             }
             chat.activeRunKey = nil
@@ -1797,7 +1892,7 @@ final class AppModel {
         let hostLabel = request.target.isRemote ? request.target.host : "本机"
         alert.messageText = "\(request.target.agent.displayName) 申请执行操作 · \(hostLabel)"
         var cwdText = ""
-        if case let .send(_, cwd, _, _, _, _) = request.action {
+        if case let .send(_, cwd, _, _, _, _, _) = request.action {
             cwdText = cwd + "\n\n"
         }
         alert.informativeText = cwdText + detail

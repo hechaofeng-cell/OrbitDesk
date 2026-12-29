@@ -28,27 +28,57 @@ struct ComposerView: View {
     }
 
     private var canSend: Bool {
-        !chat.isBusy && !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !chat.cwd.isEmpty && !workspace.showArchived
+        let hasText = !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasAttachments = !chat.pendingAttachments.isEmpty
+        return !chat.isBusy && (hasText || hasAttachments) && !chat.cwd.isEmpty && !workspace.showArchived
     }
 
     var body: some View {
         VStack(spacing: 6) {
             VStack(spacing: 8) {
+                if !chat.pendingAttachments.isEmpty {
+                    PendingAttachmentsStrip(
+                        attachments: chat.pendingAttachments,
+                        onRemove: { id in model.removeAttachmentFromCurrentChat(id) }
+                    )
+                }
+
                 MacGrowingTextView(
                     text: $chat.draft,
                     calculatedHeight: $editorHeight,
                     isFocused: $isFocused,
                     placeholder: workspace.showArchived
                         ? "归档视图 · 点按侧边栏「返回最近」后可继续发送"
-                        : "给 \(model.target.agent.displayName) 发送消息（Return 发送，⇧↩ 换行）",
+                        : "给 \(model.target.agent.displayName) 发送消息（支持拖入文件或 ⌘V 粘贴截图，Return 发送）",
                     isDisabled: chat.isLoading || workspace.showArchived,
                     onSubmit: {
                         model.sendCurrentMessage()
+                    },
+                    onDropFileURLs: { urls in
+                        model.handleDroppedURLs(urls)
+                    },
+                    onPasteImage: { image in
+                        model.attachImageToCurrentChat(image)
                     }
                 )
                 .frame(height: min(max(editorHeight, 52), 200))
 
                 HStack(spacing: 8) {
+                    // Add inline attachment button (zero remote disk writes)
+                    Button {
+                        model.chooseAttachmentsForCurrentChat()
+                    } label: {
+                        Image(systemName: "paperclip")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(MacTheme.textSecondary)
+                            .frame(width: 24, height: 24)
+                            .background(MacTheme.subtleFill, in: Circle())
+                            .pointingHandCursor()
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(chat.isBusy || workspace.showArchived)
+                    .help("添加附件（图片、PDF、Word、代码或文本；直接内联发送，不写入远端）")
+
                     // Choose project button
                     Button {
                         model.chooseLocalProject()
@@ -344,7 +374,106 @@ struct PermissionPopoverButton: View {
     }
 }
 
-/// Native AppKit NSTextView wrapper with IME-safe Return submission, Shift-Return newline, and smooth auto-growth.
+/// Horizontal strip of staged in-memory attachments displayed right above the composer editor.
+struct PendingAttachmentsStrip: View {
+    let attachments: [PromptAttachment]
+    let onRemove: (UUID) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                ForEach(attachments) { att in
+                    HStack(spacing: 7) {
+                        if att.kind == .image, let thumb = att.thumbnailData, let nsImg = NSImage(data: thumb) {
+                            Image(nsImage: nsImg)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: 22, height: 22)
+                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        } else {
+                            Image(systemName: att.summary.iconName)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                                .frame(width: 22, height: 22)
+                                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(att.name)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(MacTheme.textPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: 160, alignment: .leading)
+                            Text(att.detailLabel)
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(MacTheme.textTertiary)
+                                .lineLimit(1)
+                        }
+
+                        Button {
+                            onRemove(att.id)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(MacTheme.textTertiary)
+                                .pointingHandCursor()
+                        }
+                        .buttonStyle(.plain)
+                        .help("移除附件")
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(MacTheme.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(MacTheme.hairline, lineWidth: 0.7)
+                    )
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+}
+
+/// Compact read-only attachment pills displayed above sent user messages in single chat & collaboration rooms.
+struct SentAttachmentPills: View {
+    let attachments: [AttachmentSummary]
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(attachments) { att in
+                HStack(spacing: 5) {
+                    Image(systemName: att.iconName)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                    Text(att.name)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(MacTheme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: 180, alignment: .leading)
+                    if !att.detailLabel.isEmpty {
+                        Text(att.detailLabel)
+                            .font(.system(size: 10))
+                            .foregroundStyle(MacTheme.textTertiary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(MacTheme.controlSurface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(MacTheme.hairline, lineWidth: 0.7)
+                )
+            }
+        }
+    }
+}
+
+/// Native AppKit NSTextView wrapper with IME-safe Return submission, Shift-Return newline,
+/// smooth auto-growth, file-drop interception (no ugly raw local path dump), and ⌘V image paste.
 struct MacGrowingTextView: NSViewRepresentable {
     @Binding var text: String
     @Binding var calculatedHeight: CGFloat
@@ -352,6 +481,8 @@ struct MacGrowingTextView: NSViewRepresentable {
     var placeholder: String
     var isDisabled: Bool
     var onSubmit: () -> Void
+    var onDropFileURLs: (([URL]) -> Void)? = nil
+    var onPasteImage: ((NSImage) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -380,6 +511,7 @@ struct MacGrowingTextView: NSViewRepresentable {
         textView.textColor = .labelColor
         textView.placeholderString = placeholder
         textView.autoresizingMask = [.width]
+        textView.registerForDraggedTypes([.fileURL, .string])
 
         scrollView.documentView = textView
         return scrollView
@@ -454,6 +586,44 @@ struct MacGrowingTextView: NSViewRepresentable {
                 return
             }
             super.keyDown(with: event)
+        }
+
+        override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+            if coordinator?.parent.onDropFileURLs != nil,
+               let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+               !urls.isEmpty {
+                return .copy
+            }
+            return super.draggingEntered(sender)
+        }
+
+        override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+            if let onDrop = coordinator?.parent.onDropFileURLs,
+               let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+               !urls.isEmpty {
+                onDrop(urls)
+                return true
+            }
+            return super.performDragOperation(sender)
+        }
+
+        override func paste(_ sender: Any?) {
+            let pb = NSPasteboard.general
+            let hasPlainText = (pb.string(forType: .string)?.isEmpty == false)
+            if !hasPlainText {
+                if let onDrop = coordinator?.parent.onDropFileURLs,
+                   let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+                   !urls.isEmpty {
+                    onDrop(urls)
+                    return
+                }
+                if let onPasteImage = coordinator?.parent.onPasteImage,
+                   let img = NSImage(pasteboard: pb) {
+                    onPasteImage(img)
+                    return
+                }
+            }
+            super.paste(sender)
         }
 
         override func draw(_ dirtyRect: NSRect) {

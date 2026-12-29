@@ -336,7 +336,7 @@ public final class AgentSession: @unchecked Sendable {
         confirm: @escaping ConfirmHandler
     ) throws {
         let permMode: PermissionMode = {
-            if case let .send(_, _, _, mode, _, _) = request.action { return mode }
+            if case let .send(_, _, _, mode, _, _, _) = request.action { return mode }
             return .askApproval
         }()
         let cmd = try SSHConfig.commandFor(
@@ -520,7 +520,7 @@ public final class AgentSession: @unchecked Sendable {
             _ = try await sendRequest(method: "thread/name/set", params: ["threadId": id, "name": trimmed])
             return AgentResult()
 
-        case let .send(existingId, cwd, message, permissionMode, model, effort):
+        case let .send(existingId, cwd, message, permissionMode, model, effort, attachments):
             guard !cwd.isEmpty else { throw CoreError("请选择项目目录或输入远端绝对路径。") }
             let resolvedSession: String
 
@@ -610,17 +610,19 @@ public final class AgentSession: @unchecked Sendable {
             emitEvent(.status, "正在思考")
 
             if !isCodex {
+                let promptBlocks = PromptAttachmentFormatter.acpPromptBlocks(userMessage: message, attachments: attachments)
                 let response = try await sendRequest(method: "session/prompt", params: [
                     "sessionId": resolvedSession,
-                    "prompt": [["type": "text", "text": message]]
+                    "prompt": promptBlocks
                 ])
                 if (response["stopReason"] as? String) == "cancelled" {
                     throw CoreError("对话已中断")
                 }
             } else {
+                let codexInputs = PromptAttachmentFormatter.codexUserInputs(userMessage: message, attachments: attachments)
                 var turnParams: [String: Any] = [
                     "threadId": resolvedSession,
-                    "input": [["type": "text", "text": message, "text_elements": []]]
+                    "input": codexInputs
                 ]
                 if let model, !model.isEmpty { turnParams["model"] = model }
                 if let effort, !effort.isEmpty { turnParams["effort"] = effort }
@@ -981,7 +983,7 @@ public final class AgentSession: @unchecked Sendable {
 
     private func handleIncomingRequest(id: Any, method: String, params: [String: Any]) {
         let activeMode: PermissionMode? = {
-            if case let .send(_, _, _, mode, _, _) = req.action, prompting {
+            if case let .send(_, _, _, mode, _, _, _) = req.action, prompting {
                 return mode
             }
             return nil

@@ -269,7 +269,8 @@ extension AppModel {
         guard !isCollabRoomBusy(roomId) else { return }
 
         let rawText = (overrideText ?? collabDrafts[roomId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawText.isEmpty else { return }
+        let attachments = overrideText == nil ? (collabPendingAttachments[roomId] ?? []) : []
+        guard !rawText.isEmpty || !attachments.isEmpty else { return }
 
         let participants = roomParticipants(for: collabRooms[roomIdx])
         guard !participants.isEmpty else {
@@ -290,17 +291,20 @@ extension AppModel {
 
         if overrideText == nil {
             collabDrafts[roomId] = ""
+            collabPendingAttachments[roomId] = []
         }
 
         // Auto-title brand new room on first user message
         if collabRooms[roomIdx].messages.isEmpty && (collabRooms[roomIdx].title == "默认协作室" || collabRooms[roomIdx].title == "多智能体协作室") {
-            collabRooms[roomIdx].title = String(rawText.prefix(24))
+            let titleSeed = !rawText.isEmpty ? rawText : (attachments.first?.name ?? "附件协作")
+            collabRooms[roomIdx].title = String(titleSeed.prefix(24))
         }
 
         let userMsg = CollabMessage(
             senderType: .user,
             senderName: "你",
             text: rawText,
+            attachments: attachments.map(\.summary),
             mentionedProfileIds: targets.map(\.id)
         )
         collabRooms[roomIdx].messages.append(userMsg)
@@ -319,6 +323,9 @@ extension AppModel {
         persistCollabRooms()
 
         let dispatchMode: CollabDispatchMode = parsed.isAllMentioned ? .parallel : collabRooms[roomIdx].dispatchMode
+        let effectivePrompt = parsed.cleanedPrompt.isEmpty && !attachments.isEmpty
+            ? "请查看并分析附带的文件内容，给出你的观点和建议。"
+            : parsed.cleanedPrompt
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -334,7 +341,8 @@ extension AppModel {
                         await self?.runSingleCollabAgent(
                             profile: profile,
                             roomId: roomId,
-                            instruction: parsed.cleanedPrompt,
+                            instruction: effectivePrompt,
+                            attachments: attachments,
                             permissionMode: .readOnly
                         )
                     }
@@ -353,15 +361,16 @@ extension AppModel {
                     if Task.isCancelled { break }
                     let stepInstruction: String
                     if stepIndex == 0 {
-                        stepInstruction = parsed.cleanedPrompt
+                        stepInstruction = effectivePrompt
                     } else {
                         let prevName = targets[stepIndex - 1].name
-                        stepInstruction = "\(parsed.cleanedPrompt)\n\n（请结合前面 \(prevName) 的回复进行补充、核验或推进下一步。）"
+                        stepInstruction = "\(effectivePrompt)\n\n（请结合前面 \(prevName) 的回复进行补充、核验或推进下一步。）"
                     }
                     await self.runSingleCollabAgent(
                         profile: profile,
                         roomId: roomId,
                         instruction: stepInstruction,
+                        attachments: attachments,
                         permissionMode: effectiveModePerAgent
                     )
                 }
@@ -380,6 +389,7 @@ extension AppModel {
         profile: AgentProfile,
         roomId: UUID,
         instruction: String,
+        attachments: [PromptAttachment] = [],
         permissionMode: PermissionMode
     ) async {
         guard let roomIdx = collabRooms.firstIndex(where: { $0.id == roomId }) else { return }
@@ -471,6 +481,7 @@ extension AppModel {
                     host: roomSnapshot.host,
                     cwd: roomSnapshot.cwd.isEmpty ? defaultLocalProject : roomSnapshot.cwd,
                     prompt: promptText,
+                    attachments: attachments,
                     existingSessionId: sessionId,
                     permissionMode: permissionMode,
                     agyDataDir: dataDir,

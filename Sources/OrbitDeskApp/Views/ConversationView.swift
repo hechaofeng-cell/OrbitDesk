@@ -121,16 +121,18 @@ struct ConversationView: View {
         }
         .background(MacTheme.canvasBackground)
         .overlay {
-            if isDropTargeted && !model.target.isRemote {
+            if isDropTargeted {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
                     .background(Color.accentColor.opacity(0.06).clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous)))
                     .overlay {
                         VStack(spacing: 8) {
-                            Image(systemName: "folder.badge.plus")
+                            Image(systemName: model.target.isRemote ? "paperclip.circle" : "folder.badge.plus")
                                 .font(.system(size: 28, weight: .light))
                                 .foregroundStyle(Color.accentColor)
-                            Text("松开以打开项目文件夹或预览文件")
+                            Text(model.target.isRemote
+                                 ? "松开以添加为附件（图片、PDF、Word、代码与文本；不写入远端）"
+                                 : "松开以添加附件，或拖入文件夹切换项目")
                                 .font(.system(size: 13.5, weight: .medium))
                         }
                         .padding(20)
@@ -140,7 +142,6 @@ struct ConversationView: View {
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            guard !model.target.isRemote else { return false }
             for provider in providers {
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
                     guard let url else { return }

@@ -96,7 +96,8 @@ public struct BuiltInAgentAdapter: AgentProviderAdapter {
                 message: request.prompt,
                 permissionMode: request.permissionMode,
                 model: request.modelOverride,
-                effort: request.effort
+                effort: request.effort,
+                attachments: request.attachments
             ),
             agyDataDir: request.agyDataDir
         )
@@ -205,11 +206,14 @@ public struct OpenAICompatibleAdapter: AgentProviderAdapter {
             urlReq.setValue("Bearer \(resolvedKey)", forHTTPHeaderField: "Authorization")
         }
 
-        var messages: [[String: String]] = []
+        var messages: [[String: Any]] = []
         if !request.profile.roleHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             messages.append(["role": "system", "content": request.profile.roleHint])
         }
-        messages.append(["role": "user", "content": request.prompt])
+        messages.append([
+            "role": "user",
+            "content": PromptAttachmentFormatter.openAIUserContent(userMessage: request.prompt, attachments: request.attachments)
+        ])
 
         let body: [String: Any] = [
             "model": model,
@@ -357,7 +361,8 @@ public struct GenericACPAdapter: AgentProviderAdapter {
                 id: request.existingSessionId,
                 cwd: request.cwd,
                 message: request.prompt,
-                permissionMode: request.permissionMode
+                permissionMode: request.permissionMode,
+                attachments: request.attachments
             )
         )
 
@@ -422,12 +427,13 @@ public struct CommandCLIAdapter: AgentProviderAdapter {
         onEvent: @escaping @Sendable (ProviderStreamEvent) -> Void,
         onConfirm: @escaping @Sendable (String) async -> Bool
     ) async throws -> ProviderTurnResult {
+        let composedPrompt = PromptAttachmentFormatter.composeTextPrompt(userMessage: request.prompt, attachments: request.attachments)
         var usedPromptPlaceholder = false
         let resolvedArgs = request.profile.arguments.map { arg -> String in
             var next = arg.replacingOccurrences(of: "{{cwd}}", with: request.cwd)
             if next.contains("{{prompt}}") {
                 usedPromptPlaceholder = true
-                next = next.replacingOccurrences(of: "{{prompt}}", with: request.prompt)
+                next = next.replacingOccurrences(of: "{{prompt}}", with: composedPrompt)
             }
             return next
         }
@@ -545,7 +551,7 @@ public struct CommandCLIAdapter: AgentProviderAdapter {
                     box.setProcess(proc)
                     do {
                         try proc.run()
-                        if shouldWritePromptToStdin, let payload = (request.prompt + "\n").data(using: .utf8) {
+                        if shouldWritePromptToStdin, let payload = (composedPrompt + "\n").data(using: .utf8) {
                             inPipe.fileHandleForWriting.write(payload)
                         }
                         try? inPipe.fileHandleForWriting.close()

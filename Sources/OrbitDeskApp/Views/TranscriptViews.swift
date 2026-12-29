@@ -53,7 +53,7 @@ struct TranscriptListView: View {
                 case .message(let msg):
                     switch msg.role {
                     case .user:
-                        UserBubbleView(text: msg.text, onReusePrompt: onReusePrompt)
+                        UserBubbleView(text: msg.text, attachments: msg.attachments, onReusePrompt: onReusePrompt)
                     case .assistant:
                         AssistantTurnView(
                             text: msg.text,
@@ -162,6 +162,7 @@ struct SelectableBubbleText: NSViewRepresentable {
 
 private struct UserBubbleView: View {
     let text: String
+    var attachments: [AttachmentSummary] = []
     var onReusePrompt: ((String) -> Void)? = nil
 
     @State private var hovered = false
@@ -171,49 +172,55 @@ private struct UserBubbleView: View {
         HStack {
             Spacer(minLength: 72)
             VStack(alignment: .trailing, spacing: 5) {
-                SelectableBubbleText(text: text)
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 10)
-                    .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(Color.accentColor.opacity(0.11))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(Color.accentColor.opacity(0.16), lineWidth: 0.75)
-                    )
+                if !attachments.isEmpty {
+                    SentAttachmentPills(attachments: attachments)
+                }
 
-                HStack(spacing: 10) {
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(text, forType: .string)
-                        copied = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                            copied = false
-                        }
-                    } label: {
-                        Label(copied ? "已拷贝" : "拷贝", systemImage: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 11))
-                            .foregroundStyle(copied ? MacTheme.connectedGreen : MacTheme.textTertiary)
-                            .pointingHandCursor()
-                    }
-                    .buttonStyle(.plain)
+                if !text.isEmpty {
+                    SelectableBubbleText(text: text)
+                        .padding(.horizontal, 15)
+                        .padding(.vertical, 10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color.accentColor.opacity(0.11))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(Color.accentColor.opacity(0.16), lineWidth: 0.75)
+                        )
 
-                    if let onReusePrompt {
+                    HStack(spacing: 10) {
                         Button {
-                            onReusePrompt(text)
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                            copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                copied = false
+                            }
                         } label: {
-                            Label("填入输入框", systemImage: "arrow.uturn.left")
+                            Label(copied ? "已拷贝" : "拷贝", systemImage: copied ? "checkmark" : "doc.on.doc")
                                 .font(.system(size: 11))
-                                .foregroundStyle(MacTheme.textTertiary)
+                                .foregroundStyle(copied ? MacTheme.connectedGreen : MacTheme.textTertiary)
                                 .pointingHandCursor()
                         }
                         .buttonStyle(.plain)
+
+                        if let onReusePrompt {
+                            Button {
+                                onReusePrompt(text)
+                            } label: {
+                                Label("填入输入框", systemImage: "arrow.uturn.left")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(MacTheme.textTertiary)
+                                    .pointingHandCursor()
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
+                    .padding(.trailing, 4)
+                    .opacity(hovered || copied ? 1 : 0.45)
+                    .animation(.easeOut(duration: 0.15), value: hovered)
                 }
-                .padding(.trailing, 4)
-                .opacity(hovered || copied ? 1 : 0.45)
-                .animation(.easeOut(duration: 0.15), value: hovered)
             }
             .onHover { hovered = $0 }
         }

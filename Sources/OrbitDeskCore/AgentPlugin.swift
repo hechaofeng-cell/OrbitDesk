@@ -248,6 +248,7 @@ public struct ProviderTurnRequest: Sendable {
     public var host: String
     public var cwd: String
     public var prompt: String
+    public var attachments: [PromptAttachment]
     public var existingSessionId: String?
     public var permissionMode: PermissionMode
     public var agyDataDir: AgyDataDir
@@ -263,6 +264,7 @@ public struct ProviderTurnRequest: Sendable {
         host: String = "",
         cwd: String,
         prompt: String,
+        attachments: [PromptAttachment] = [],
         existingSessionId: String? = nil,
         permissionMode: PermissionMode = .askApproval,
         agyDataDir: AgyDataDir = .cli,
@@ -277,6 +279,7 @@ public struct ProviderTurnRequest: Sendable {
         self.host = host
         self.cwd = cwd
         self.prompt = prompt
+        self.attachments = attachments
         self.existingSessionId = existingSessionId
         self.permissionMode = permissionMode
         self.agyDataDir = agyDataDir

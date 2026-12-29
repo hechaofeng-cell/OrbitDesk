@@ -128,12 +128,27 @@ public struct ChatMessage: Identifiable, Hashable, Codable, Sendable {
     public var role: Role
     public var text: String
     public var turn: String?
+    public var attachments: [AttachmentSummary]
 
-    public init(id: UUID = UUID(), role: Role, text: String, turn: String? = nil) {
+    public init(id: UUID = UUID(), role: Role, text: String, turn: String? = nil, attachments: [AttachmentSummary] = []) {
         self.id = id
         self.role = role
         self.text = text
         self.turn = turn
+        self.attachments = attachments
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, role, text, turn, attachments
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.role = try c.decode(Role.self, forKey: .role)
+        self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.turn = try c.decodeIfPresent(String.self, forKey: .turn)
+        self.attachments = try c.decodeIfPresent([AttachmentSummary].self, forKey: .attachments) ?? []
     }
 }
 
@@ -224,7 +239,7 @@ public enum AgentAction: Sendable {
     case listModels
     case read(id: String, cwd: String)
     case fork(id: String, cwd: String, turn: String? = nil)
-    case send(id: String?, cwd: String, message: String, permissionMode: PermissionMode, model: String? = nil, effort: String? = nil)
+    case send(id: String?, cwd: String, message: String, permissionMode: PermissionMode, model: String? = nil, effort: String? = nil, attachments: [PromptAttachment] = [])
     case archive(id: String)
     case unarchive(id: String)
     case deleteThread(id: String)

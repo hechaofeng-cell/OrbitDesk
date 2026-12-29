@@ -1,6 +1,7 @@
 import AppKit
 import OrbitDeskCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Sidebar list rendered when `activeMode == .collab`.
 struct CollabSidebarContent: View {
@@ -171,9 +172,14 @@ struct CollaborationRoomView: View {
 
     @State private var editorHeight: CGFloat = 54
     @State private var isFocused: Bool = false
+    @State private var isDropTargeted: Bool = false
 
     private var participants: [AgentProfile] {
         model.roomParticipants(for: room)
+    }
+
+    private var pendingAttachments: [PromptAttachment] {
+        model.collabPendingAttachments[room.id] ?? []
     }
 
     private var runningSet: Set<String> {
@@ -192,7 +198,8 @@ struct CollaborationRoomView: View {
     }
 
     private var canSend: Bool {
-        !isBusy && !(model.collabDrafts[room.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasText = !(model.collabDrafts[room.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return !isBusy && (hasText || !pendingAttachments.isEmpty)
     }
 
     private var activeMentionSuggestions: [AgentProfile] {
@@ -315,6 +322,36 @@ struct CollaborationRoomView: View {
                 .padding(.top, 4)
         }
         .background(MacTheme.canvasBackground)
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
+                    .background(Color.accentColor.opacity(0.06).clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous)))
+                    .overlay {
+                        VStack(spacing: 8) {
+                            Image(systemName: "paperclip.circle")
+                                .font(.system(size: 28, weight: .light))
+                                .foregroundStyle(Color.accentColor)
+                            Text("松开以作为协作室附件发送（图片、PDF、Word、代码与文本；不写入远端）")
+                                .font(.system(size: 13.5, weight: .medium))
+                        }
+                        .padding(20)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .padding(16)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            for provider in providers {
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    guard let url else { return }
+                    Task { @MainActor in
+                        model.attachFilesToCollabRoom([url], roomId: room.id)
+                    }
+                }
+            }
+            return true
+        }
     }
 
     // MARK: - Top Participant & Dispatch Strip
@@ -545,19 +582,47 @@ struct CollaborationRoomView: View {
             }
 
             VStack(spacing: 8) {
+                if !pendingAttachments.isEmpty {
+                    PendingAttachmentsStrip(
+                        attachments: pendingAttachments,
+                        onRemove: { id in model.removeAttachmentFromCollabRoom(id, roomId: room.id) }
+                    )
+                }
+
                 MacGrowingTextView(
                     text: draftBinding,
                     calculatedHeight: $editorHeight,
                     isFocused: $isFocused,
-                    placeholder: "输入消息，用 @Codex / @Antigravity / @All 点名协作（Return 发送，⇧↩ 换行）",
+                    placeholder: "输入消息，用 @Codex / @Antigravity / @All 点名协作（支持拖入文件或 ⌘V 粘贴截图）",
                     isDisabled: isBusy,
                     onSubmit: {
                         model.sendCollabMessage(in: room.id)
+                    },
+                    onDropFileURLs: { urls in
+                        model.attachFilesToCollabRoom(urls, roomId: room.id)
+                    },
+                    onPasteImage: { image in
+                        model.attachImageToCollabRoom(image, roomId: room.id)
                     }
                 )
                 .frame(height: min(max(editorHeight, 52), 200))
 
                 HStack(spacing: 8) {
+                    // Add inline attachment button (zero remote disk writes)
+                    Button {
+                        model.chooseAttachmentsForCollabRoom(room.id)
+                    } label: {
+                        Image(systemName: "paperclip")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(MacTheme.textSecondary)
+                            .frame(width: 24, height: 24)
+                            .background(MacTheme.subtleFill, in: Circle())
+                            .pointingHandCursor()
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy)
+                    .help("添加附件（图片、PDF、Word、代码或文本；直接内联发给本轮智能体，不写入远端）")
+
                     // Quick-insert @ pills
                     Button {
                         insertMention("All")
@@ -726,43 +791,49 @@ private struct CollabMessageRow: View {
                         }
                     }
 
-                    SelectableBubbleText(text: message.text)
-                        .padding(.horizontal, 15)
-                        .padding(.vertical, 10)
-                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.accentColor.opacity(0.11)))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.accentColor.opacity(0.16), lineWidth: 0.75))
+                    if !message.attachments.isEmpty {
+                        SentAttachmentPills(attachments: message.attachments)
+                    }
 
-                    HStack(spacing: 10) {
-                        Button {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(message.text, forType: .string)
-                            copied = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                copied = false
-                            }
-                        } label: {
-                            Label(copied ? "已拷贝" : "拷贝", systemImage: copied ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 11))
-                                .foregroundStyle(copied ? MacTheme.connectedGreen : MacTheme.textTertiary)
-                                .pointingHandCursor()
-                        }
-                        .buttonStyle(.plain)
+                    if !message.text.isEmpty {
+                        SelectableBubbleText(text: message.text)
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.accentColor.opacity(0.11)))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.accentColor.opacity(0.16), lineWidth: 0.75))
 
-                        if let onReusePrompt {
+                        HStack(spacing: 10) {
                             Button {
-                                onReusePrompt(message.text)
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(message.text, forType: .string)
+                                copied = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                    copied = false
+                                }
                             } label: {
-                                Label("填入输入框", systemImage: "arrow.uturn.left")
+                                Label(copied ? "已拷贝" : "拷贝", systemImage: copied ? "checkmark" : "doc.on.doc")
                                     .font(.system(size: 11))
-                                    .foregroundStyle(MacTheme.textTertiary)
+                                    .foregroundStyle(copied ? MacTheme.connectedGreen : MacTheme.textTertiary)
                                     .pointingHandCursor()
                             }
                             .buttonStyle(.plain)
+
+                            if let onReusePrompt {
+                                Button {
+                                    onReusePrompt(message.text)
+                                } label: {
+                                    Label("填入输入框", systemImage: "arrow.uturn.left")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(MacTheme.textTertiary)
+                                        .pointingHandCursor()
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
+                        .padding(.trailing, 4)
+                        .opacity(hovered || copied ? 1 : 0.45)
+                        .animation(.easeOut(duration: 0.15), value: hovered)
                     }
-                    .padding(.trailing, 4)
-                    .opacity(hovered || copied ? 1 : 0.45)
-                    .animation(.easeOut(duration: 0.15), value: hovered)
                 }
                 .onHover { hovered = $0 }
             }
