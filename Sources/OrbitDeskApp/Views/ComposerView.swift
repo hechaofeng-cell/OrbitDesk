@@ -77,7 +77,7 @@ struct ComposerView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(chat.isBusy || workspace.showArchived)
-                    .help("添加附件（图片、PDF、Word、代码或文本；直接内联发送，不写入远端）")
+                    .help("添加附件（图片、PDF、PPTX、Word、Excel、代码或文本；直接内联发送，不写入远端）")
 
                     // Choose project button
                     Button {

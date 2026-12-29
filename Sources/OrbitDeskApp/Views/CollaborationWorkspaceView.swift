@@ -366,7 +366,7 @@ struct CollaborationRoomView: View {
                             Image(systemName: "paperclip.circle")
                                 .font(.system(size: 28, weight: .light))
                                 .foregroundStyle(Color.accentColor)
-                            Text("松开以作为协作室附件发送（图片、PDF、Word、代码与文本；不写入远端）")
+                            Text("松开以作为协作室附件发送（图片、PDF、PPTX、Word、Excel 与代码；不写入远端）")
                                 .font(.system(size: 13.5, weight: .medium))
                         }
                         .padding(20)
@@ -655,7 +655,7 @@ struct CollaborationRoomView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isBusy)
-                    .help("添加附件（图片、PDF、Word、代码或文本；直接内联发给本轮智能体，不写入远端）")
+                    .help("添加附件（图片、PDF、PPTX、Word、Excel、代码或文本；直接内联发给本轮智能体，不写入远端）")
 
                     // Quick-insert @ pills
                     Button {

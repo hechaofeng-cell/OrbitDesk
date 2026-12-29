@@ -141,4 +141,126 @@ struct PromptAttachmentTests {
         let decodedCollab = try JSONDecoder().decode(CollabMessage.self, from: Data(legacyCollabJSON.utf8))
         #expect(decodedCollab.attachments.isEmpty)
     }
+
+    @Test("Extracts slides, tables, and speaker notes from PPTX and worksheets from XLSX in numeric order")
+    @MainActor
+    func extractPPTXAndXLSX() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("orbitdesk-office-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Build a minimal real .pptx archive with slide1, slide2, slide10 (to verify numeric sort) + speaker notes
+        let pptxSrc = root.appendingPathComponent("pptx-src", isDirectory: true)
+        let slidesDir = pptxSrc.appendingPathComponent("ppt/slides", isDirectory: true)
+        let notesDir = pptxSrc.appendingPathComponent("ppt/notesSlides", isDirectory: true)
+        try FileManager.default.createDirectory(at: slidesDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: notesDir, withIntermediateDirectories: true)
+
+        try """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <p:cSld><p:spTree>
+            <p:sp><p:txBody><a:p><a:r><a:t>开题答辩汇报</a:t></a:r></a:p><a:p><a:r><a:t>第一页摘要</a:t></a:r></a:p></p:txBody></p:sp>
+          </p:spTree></p:cSld>
+        </p:sld>
+        """.write(to: slidesDir.appendingPathComponent("slide1.xml"), atomically: true, encoding: .utf8)
+
+        try """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <p:cSld><p:spTree>
+            <a:tbl>
+              <a:tr><a:tc><a:txBody><a:p><a:r><a:t>模型</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>指标</a:t></a:r></a:p></a:txBody></a:tc></a:tr>
+              <a:tr><a:tc><a:txBody><a:p><a:r><a:t>Baseline</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>82.5%</a:t></a:r></a:p></a:txBody></a:tc></a:tr>
+            </a:tbl>
+          </p:spTree></p:cSld>
+        </p:sld>
+        """.write(to: slidesDir.appendingPathComponent("slide2.xml"), atomically: true, encoding: .utf8)
+
+        try """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <p:cSld><p:spTree>
+            <p:sp><p:txBody><a:p><a:r><a:t>致谢与总结</a:t></a:r></a:p></p:txBody></p:sp>
+          </p:spTree></p:cSld>
+        </p:sld>
+        """.write(to: slidesDir.appendingPathComponent("slide10.xml"), atomically: true, encoding: .utf8)
+
+        try """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <p:cSld><p:spTree>
+            <p:sp><p:txBody><a:p><a:r><a:t>这里重点强调实验结论</a:t></a:r></a:p><a:p><a:r><a:t>1</a:t></a:r></a:p></p:txBody></p:sp>
+          </p:spTree></p:cSld>
+        </p:notes>
+        """.write(to: notesDir.appendingPathComponent("notesSlide1.xml"), atomically: true, encoding: .utf8)
+
+        let pptxURL = root.appendingPathComponent("答辩汇报.pptx")
+        try zipDirectory(pptxSrc, to: pptxURL)
+
+        let pptxAtt = try PromptAttachmentLoader.load(from: pptxURL)
+        #expect(pptxAtt.kind == .document)
+        #expect(pptxAtt.detailLabel.contains("PPTX · 3 页"))
+        let pptxText = try #require(pptxAtt.extractedText)
+        #expect(pptxText.contains("开题答辩汇报"))
+        #expect(pptxText.contains("这里重点强调实验结论"))
+        #expect(pptxText.contains("Baseline | 82.5%"))
+        // Verify slide 2 appears before slide 10 (numeric sort, not alphabetical!)
+        let idx2 = try #require(pptxText.range(of: "--- 第 2 页 ---")).lowerBound
+        let idx10 = try #require(pptxText.range(of: "--- 第 10 页 ---")).lowerBound
+        #expect(idx2 < idx10)
+
+        // Build a minimal real .xlsx archive with sharedStrings + workbook + sheet1
+        let xlsxSrc = root.appendingPathComponent("xlsx-src", isDirectory: true)
+        let wsDir = xlsxSrc.appendingPathComponent("xl/worksheets", isDirectory: true)
+        try FileManager.default.createDirectory(at: wsDir, withIntermediateDirectories: true)
+
+        try """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheets><sheet name="实验结果" sheetId="1"/></sheets>
+        </workbook>
+        """.write(to: xlsxSrc.appendingPathComponent("xl/workbook.xml"), atomically: true, encoding: .utf8)
+
+        try """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <si><t>方法</t></si>
+          <si><t>F1分数</t></si>
+          <si><t>Ours</t></si>
+        </sst>
+        """.write(to: xlsxSrc.appendingPathComponent("xl/sharedStrings.xml"), atomically: true, encoding: .utf8)
+
+        try """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+            <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>0.914</v></c></row>
+          </sheetData>
+        </worksheet>
+        """.write(to: wsDir.appendingPathComponent("sheet1.xml"), atomically: true, encoding: .utf8)
+
+        let xlsxURL = root.appendingPathComponent("results.xlsx")
+        try zipDirectory(xlsxSrc, to: xlsxURL)
+
+        let xlsxAtt = try PromptAttachmentLoader.load(from: xlsxURL)
+        #expect(xlsxAtt.kind == .document)
+        #expect(xlsxAtt.detailLabel.contains("Excel · 1 表"))
+        let xlsxText = try #require(xlsxAtt.extractedText)
+        #expect(xlsxText.contains("--- 工作表：实验结果 ---"))
+        #expect(xlsxText.contains("方法\tF1分数"))
+        #expect(xlsxText.contains("Ours\t0.914"))
+    }
+
+    private func zipDirectory(_ sourceDir: URL, to destZip: URL) throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        proc.currentDirectoryURL = sourceDir
+        proc.arguments = ["-q", "-r", destZip.path, "."]
+        try proc.run()
+        proc.waitUntilExit()
+        #expect(proc.terminationStatus == 0)
+    }
 }

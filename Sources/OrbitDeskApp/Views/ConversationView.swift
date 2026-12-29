@@ -186,7 +186,7 @@ struct ConversationView: View {
                                 .font(.system(size: 28, weight: .light))
                                 .foregroundStyle(Color.accentColor)
                             Text(model.target.isRemote
-                                 ? "松开以添加为附件（图片、PDF、Word、代码与文本；不写入远端）"
+                                 ? "松开以添加为附件（图片、PDF、PPTX、Word、Excel 与代码；不写入远端）"
                                  : "松开以添加附件，或拖入文件夹切换项目")
                                 .font(.system(size: 13.5, weight: .medium))
                         }

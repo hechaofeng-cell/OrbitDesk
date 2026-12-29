@@ -92,10 +92,14 @@ public struct PromptAttachment: Identifiable, Hashable, Sendable {
 }
 
 public enum PromptAttachmentLoader {
-    public static let maxRawFileBytes = 30 * 1024 * 1024 // 30 MB guard
-    public static let maxExtractedCharacters = 80_000
+    public static let maxRawFileBytes = 30 * 1024 * 1024      // 30 MB for plain text / code
+    public static let maxImageFileBytes = 50 * 1024 * 1024    // 50 MB raw image (auto-resized & compressed)
+    public static let maxDocumentFileBytes = 200 * 1024 * 1024 // 200 MB for PDF / PPTX / DOCX / XLSX (extracts compact text)
+    public static let maxExtractedCharacters = 120_000
     public static let maxImageDimension: CGFloat = 2048
     public static let maxPDFPages = 120
+    public static let maxXLSXSheets = 20
+    public static let maxXLSXRowsPerSheet = 500
 
     private static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "tif", "tiff", "bmp"
@@ -103,6 +107,10 @@ public enum PromptAttachmentLoader {
 
     private static let officeDocumentExtensions: Set<String> = [
         "docx", "doc", "rtf", "odt"
+    ]
+
+    private static let extractableDocumentExtensions: Set<String> = [
+        "pdf", "pptx", "xlsx", "docx", "doc", "rtf", "odt"
     ]
 
     private static let textExtensions: Set<String> = [
@@ -129,12 +137,24 @@ public enum PromptAttachmentLoader {
 
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
         let sizeBytes = (attrs[.size] as? NSNumber)?.intValue ?? 0
-        guard sizeBytes <= maxRawFileBytes else {
-            throw CoreError("「\(url.lastPathComponent)」体积超过 30 MB，无法直接作为内联附件发送。")
-        }
-
         let name = url.lastPathComponent
         let ext = url.pathExtension.lowercased()
+
+        let limitBytes: Int
+        let limitLabel: String
+        if extractableDocumentExtensions.contains(ext) {
+            limitBytes = maxDocumentFileBytes
+            limitLabel = "200 MB"
+        } else if imageExtensions.contains(ext) {
+            limitBytes = maxImageFileBytes
+            limitLabel = "50 MB"
+        } else {
+            limitBytes = maxRawFileBytes
+            limitLabel = "30 MB"
+        }
+        guard sizeBytes <= limitBytes else {
+            throw CoreError("「\(name)」体积（\(formatSize(sizeBytes))）超过当前类型上限（\(limitLabel)），无法作为内联附件发送。")
+        }
 
         if imageExtensions.contains(ext) {
             guard let img = NSImage(contentsOf: url) else {
@@ -145,6 +165,22 @@ public enum PromptAttachmentLoader {
 
         if ext == "pdf" {
             return try extractPDF(from: url, name: name, sizeBytes: sizeBytes)
+        }
+
+        if ext == "pptx" {
+            return try extractPPTX(from: url, name: name, sizeBytes: sizeBytes)
+        }
+
+        if ext == "ppt" {
+            throw CoreError("暂不支持旧版二进制 .ppt 格式；请在 PowerPoint / WPS / Keynote 中另存为 .pptx 或导出为 PDF 后拖入。")
+        }
+
+        if ext == "xlsx" {
+            return try extractXLSX(from: url, name: name, sizeBytes: sizeBytes)
+        }
+
+        if ext == "xls" {
+            throw CoreError("暂不支持旧版二进制 .xls 格式；请另存为 .xlsx 或 .csv 后拖入。")
         }
 
         if officeDocumentExtensions.contains(ext) {
@@ -332,6 +368,161 @@ public enum PromptAttachmentLoader {
         )
     }
 
+    /// Extracts slide text, tables, and speaker notes from `.pptx` by selectively unzipping only the lightweight XML entries
+    /// (skips embedded high-res images/videos so even 100+ MB decks extract in milliseconds without writing anything to remote).
+    private static func extractPPTX(from url: URL, name: String, sizeBytes: Int) throws -> PromptAttachment {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("orbitdesk-pptx-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        try runUnzip(
+            archivePath: url.path,
+            patterns: ["ppt/slides/slide*.xml", "ppt/notesSlides/notesSlide*.xml"],
+            destinationDir: tmpDir.path
+        )
+
+        let slidesDir = tmpDir.appendingPathComponent("ppt/slides", isDirectory: true)
+        let notesDir = tmpDir.appendingPathComponent("ppt/notesSlides", isDirectory: true)
+        let slideFiles = numberedXMLFiles(in: slidesDir, prefix: "slide")
+        guard !slideFiles.isEmpty else {
+            throw CoreError("无法从「\(name)」读取幻灯片内容，请确认文件未损坏且未加密。")
+        }
+
+        var sections: [String] = []
+        sections.reserveCapacity(slideFiles.count)
+        for (slideNum, slideURL) in slideFiles {
+            guard let data = try? Data(contentsOf: slideURL) else { continue }
+            let slideText = PPTXSlideXMLParser.extractText(from: data)
+            var noteText = ""
+            let noteURL = notesDir.appendingPathComponent("notesSlide\(slideNum).xml")
+            if let noteData = try? Data(contentsOf: noteURL) {
+                let rawNote = PPTXSlideXMLParser.extractText(from: noteData)
+                // Filter out lone slide number placeholders in speaker notes
+                let filteredLines = rawNote
+                    .split(whereSeparator: \.isNewline)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty && $0 != "\(slideNum)" }
+                noteText = filteredLines.joined(separator: "\n")
+            }
+
+            if slideText.isEmpty && noteText.isEmpty {
+                sections.append("--- 第 \(slideNum) 页 ---\n（本页无提取到的纯文本，可能主要为图片或图表）")
+            } else if noteText.isEmpty {
+                sections.append("--- 第 \(slideNum) 页 ---\n\(slideText)")
+            } else if slideText.isEmpty {
+                sections.append("--- 第 \(slideNum) 页 ---\n[演讲者备注]\n\(noteText)")
+            } else {
+                sections.append("--- 第 \(slideNum) 页 ---\n\(slideText)\n\n[演讲者备注]\n\(noteText)")
+            }
+        }
+
+        let combined = sections.joined(separator: "\n\n")
+        let clamped = clampText(combined)
+        return PromptAttachment(
+            name: name,
+            kind: .document,
+            mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            sizeBytes: sizeBytes,
+            detailLabel: "PPTX · \(slideFiles.count) 页 · \(formatSize(sizeBytes))",
+            extractedText: clamped
+        )
+    }
+
+    /// Extracts worksheet tables from `.xlsx` by selectively unzipping only workbook/sharedStrings/sheet XML entries.
+    private static func extractXLSX(from url: URL, name: String, sizeBytes: Int) throws -> PromptAttachment {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("orbitdesk-xlsx-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        try runUnzip(
+            archivePath: url.path,
+            patterns: ["xl/workbook.xml", "xl/sharedStrings.xml", "xl/worksheets/sheet*.xml"],
+            destinationDir: tmpDir.path
+        )
+
+        let sheetsDir = tmpDir.appendingPathComponent("xl/worksheets", isDirectory: true)
+        let sheetFiles = numberedXMLFiles(in: sheetsDir, prefix: "sheet")
+        guard !sheetFiles.isEmpty else {
+            throw CoreError("无法从「\(name)」读取 Excel 工作表，请确认文件未损坏且未加密。")
+        }
+
+        let sharedStrings: [String]
+        if let ssData = try? Data(contentsOf: tmpDir.appendingPathComponent("xl/sharedStrings.xml")) {
+            sharedStrings = XLSXSharedStringsParser.parse(from: ssData)
+        } else {
+            sharedStrings = []
+        }
+
+        let sheetNames: [String]
+        if let wbData = try? Data(contentsOf: tmpDir.appendingPathComponent("xl/workbook.xml")) {
+            sheetNames = XLSXWorkbookParser.parseSheetNames(from: wbData)
+        } else {
+            sheetNames = []
+        }
+
+        let limitedSheets = Array(sheetFiles.prefix(maxXLSXSheets))
+        var sections: [String] = []
+        for (idx, item) in limitedSheets.enumerated() {
+            let (sheetNum, sheetURL) = item
+            guard let data = try? Data(contentsOf: sheetURL) else { continue }
+            let sheetTitle = idx < sheetNames.count ? sheetNames[idx] : "Sheet\(sheetNum)"
+            let (rows, truncated) = XLSXSheetParser.parseRows(from: data, sharedStrings: sharedStrings, maxRows: maxXLSXRowsPerSheet)
+            if rows.isEmpty { continue }
+            var body = rows.joined(separator: "\n")
+            if truncated {
+                body += "\n[...该工作表行数较多，仅提取前 \(maxXLSXRowsPerSheet) 行...]"
+            }
+            sections.append("--- 工作表：\(sheetTitle) ---\n\(body)")
+        }
+
+        guard !sections.isEmpty else {
+            throw CoreError("表格「\(name)」未提取到单元格内容。")
+        }
+
+        var combined = sections.joined(separator: "\n\n")
+        if sheetFiles.count > maxXLSXSheets {
+            combined += "\n\n[...共 \(sheetFiles.count) 个工作表，仅提取前 \(maxXLSXSheets) 个...]"
+        }
+        let clamped = clampText(combined)
+        return PromptAttachment(
+            name: name,
+            kind: .document,
+            mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            sizeBytes: sizeBytes,
+            detailLabel: "Excel · \(sheetFiles.count) 表 · \(formatSize(sizeBytes))",
+            extractedText: clamped
+        )
+    }
+
+    private static func runUnzip(archivePath: String, patterns: [String], destinationDir: String) throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        proc.arguments = ["-q", "-o", archivePath] + patterns + ["-d", destinationDir]
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        try proc.run()
+        proc.waitUntilExit()
+        // Exit code 0 = ok, 1 = minor warning, 11 = optional glob (e.g. notesSlides) not present
+        guard proc.terminationStatus == 0 || proc.terminationStatus == 1 || proc.terminationStatus == 11 else {
+            throw CoreError("无法解压 Office 文档（code=\(proc.terminationStatus)），请确认文件未加密或损坏。")
+        }
+    }
+
+    private static func numberedXMLFiles(in directory: URL, prefix: String) -> [(Int, URL)] {
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
+            return []
+        }
+        var items: [(Int, URL)] = []
+        for u in urls where u.pathExtension.lowercased() == "xml" {
+            let stem = u.deletingPathExtension().lastPathComponent
+            guard stem.hasPrefix(prefix), let num = Int(stem.dropFirst(prefix.count)) else { continue }
+            items.append((num, u))
+        }
+        return items.sorted { $0.0 < $1.0 }
+    }
+
     private static func extractPlainText(from url: URL, name: String, ext: String, sizeBytes: Int) throws -> PromptAttachment {
         let knownText = textExtensions.contains(ext) || textExtensions.contains(name.lowercased())
         let data = try Data(contentsOf: url)
@@ -339,7 +530,7 @@ public enum PromptAttachmentLoader {
         if !knownText {
             // Allow extensionless or uncommon text files up to 2 MB as long as they contain no NUL bytes
             guard data.count <= 2 * 1024 * 1024, !data.contains(0) else {
-                throw CoreError("暂不支持将「\(name)」作为无落盘内联附件；支持图片、PDF、Word (.docx/.doc/.rtf) 及各类文本/代码/CSV/JSON 文件。")
+                throw CoreError("暂不支持将「\(name)」作为无落盘内联附件；支持图片、PDF、PPT (.pptx)、Word (.docx/.doc/.rtf)、Excel (.xlsx) 及各类文本/代码/CSV/JSON 文件。")
             }
         } else if data.contains(0) {
             throw CoreError("「\(name)」包含二进制字节，无法按纯文本内联读取。")
@@ -469,5 +660,242 @@ public enum PromptAttachmentFormatter {
             }
         }
         return blocks
+    }
+}
+
+// MARK: - Lightweight Foundation XML Parsers for PPTX & XLSX
+
+private final class PPTXSlideXMLParser: NSObject, XMLParserDelegate {
+    private var inTextRun = false
+    private var inTableRow = false
+    private var inTableCell = false
+    private var currentParagraph = ""
+    private var currentCellParagraphs: [String] = []
+    private var currentRowCells: [String] = []
+    private var outputLines: [String] = []
+
+    static func extractText(from data: Data) -> String {
+        let delegate = PPTXSlideXMLParser()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.parse()
+        return delegate.outputLines
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    private func localName(_ elementName: String) -> String {
+        if let colon = elementName.lastIndex(of: ":") {
+            return String(elementName[elementName.index(after: colon)...])
+        }
+        return elementName
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        switch localName(elementName) {
+        case "tr":
+            inTableRow = true
+            currentRowCells = []
+        case "tc":
+            inTableCell = true
+            currentCellParagraphs = []
+        case "p":
+            currentParagraph = ""
+        case "t":
+            inTextRun = true
+        case "br":
+            currentParagraph += "\n"
+        default:
+            break
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if inTextRun {
+            currentParagraph += string
+        }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        switch localName(elementName) {
+        case "t":
+            inTextRun = false
+        case "p":
+            let trimmed = currentParagraph.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                if inTableCell {
+                    currentCellParagraphs.append(trimmed)
+                } else {
+                    outputLines.append(trimmed)
+                }
+            }
+            currentParagraph = ""
+        case "tc":
+            if inTableCell {
+                currentRowCells.append(currentCellParagraphs.joined(separator: " "))
+                currentCellParagraphs = []
+                inTableCell = false
+            }
+        case "tr":
+            if inTableRow {
+                let rowText = currentRowCells.joined(separator: " | ").trimmingCharacters(in: .whitespaces)
+                if !rowText.isEmpty {
+                    outputLines.append(rowText)
+                }
+                currentRowCells = []
+                inTableRow = false
+            }
+        default:
+            break
+        }
+    }
+}
+
+private final class XLSXSharedStringsParser: NSObject, XMLParserDelegate {
+    private var strings: [String] = []
+    private var inSI = false
+    private var inT = false
+    private var buffer = ""
+
+    static func parse(from data: Data) -> [String] {
+        let delegate = XLSXSharedStringsParser()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.parse()
+        return delegate.strings
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        let name = elementName.split(separator: ":").last.map(String.init) ?? elementName
+        if name == "si" {
+            inSI = true
+            buffer = ""
+        } else if inSI && name == "t" {
+            inT = true
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if inT { buffer += string }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        let name = elementName.split(separator: ":").last.map(String.init) ?? elementName
+        if name == "t" {
+            inT = false
+        } else if name == "si" {
+            strings.append(buffer)
+            buffer = ""
+            inSI = false
+        }
+    }
+}
+
+private final class XLSXWorkbookParser: NSObject, XMLParserDelegate {
+    private var names: [String] = []
+
+    static func parseSheetNames(from data: Data) -> [String] {
+        let delegate = XLSXWorkbookParser()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.parse()
+        return delegate.names
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        let name = elementName.split(separator: ":").last.map(String.init) ?? elementName
+        if name == "sheet", let sheetName = attributeDict["name"], !sheetName.isEmpty {
+            names.append(sheetName)
+        }
+    }
+}
+
+private final class XLSXSheetParser: NSObject, XMLParserDelegate {
+    private let sharedStrings: [String]
+    private let maxRows: Int
+    private var rows: [String] = []
+    private var truncated = false
+
+    private var inRow = false
+    private var currentRowCells: [String] = []
+    private var currentCellType = ""
+    private var inValue = false
+    private var inInlineText = false
+    private var cellBuffer = ""
+
+    init(sharedStrings: [String], maxRows: Int) {
+        self.sharedStrings = sharedStrings
+        self.maxRows = maxRows
+    }
+
+    static func parseRows(from data: Data, sharedStrings: [String], maxRows: Int) -> ([String], Bool) {
+        let delegate = XLSXSheetParser(sharedStrings: sharedStrings, maxRows: maxRows)
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.parse()
+        return (delegate.rows, delegate.truncated)
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        let name = elementName.split(separator: ":").last.map(String.init) ?? elementName
+        switch name {
+        case "row":
+            inRow = true
+            currentRowCells = []
+        case "c":
+            currentCellType = attributeDict["t"] ?? ""
+            cellBuffer = ""
+        case "v":
+            inValue = true
+        case "t":
+            inInlineText = true
+        default:
+            break
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if inValue || inInlineText {
+            cellBuffer += string
+        }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        let name = elementName.split(separator: ":").last.map(String.init) ?? elementName
+        switch name {
+        case "v":
+            inValue = false
+        case "t":
+            inInlineText = false
+        case "c":
+            let raw = cellBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolved: String
+            if currentCellType == "s", let idx = Int(raw), idx >= 0, idx < sharedStrings.count {
+                resolved = sharedStrings[idx]
+            } else {
+                resolved = raw
+            }
+            let singleLine = resolved.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            currentRowCells.append(singleLine)
+            cellBuffer = ""
+            currentCellType = ""
+        case "row":
+            if inRow {
+                let joined = currentRowCells.joined(separator: "\t").trimmingCharacters(in: .whitespaces)
+                if !joined.isEmpty {
+                    if rows.count < maxRows {
+                        rows.append(joined)
+                    } else {
+                        truncated = true
+                        parser.abortParsing()
+                    }
+                }
+                currentRowCells = []
+                inRow = false
+            }
+        default:
+            break
+        }
     }
 }
