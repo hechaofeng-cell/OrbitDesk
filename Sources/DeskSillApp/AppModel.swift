@@ -107,7 +107,7 @@ final class TargetWorkspace: Identifiable {
     var listError: String = ""
     var listNotice: String = ""
     var lastSyncedAt: Date?
-    var foldedProjects: Set<String> = []
+    var expandedProjects: Set<String> = []
     var models: [ModelOption] = []
     var directoryExistsCache: [String: Bool] = [:]
 
@@ -1090,6 +1090,9 @@ final class AppModel {
             return
         }
         let ws = currentWorkspace
+        if !thread.cwd.isEmpty {
+            ws.expandedProjects.insert(thread.cwd)
+        }
         if !fork, let existing = ws.chats.values.first(where: { $0.threadId == thread.id }) {
             if !reload || existing.isBusy {
                 ws.currentChatId = existing.id

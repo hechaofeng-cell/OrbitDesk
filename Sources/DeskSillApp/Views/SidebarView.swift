@@ -324,7 +324,15 @@ private struct EnvironmentTreeSection: View {
                 .buttonStyle(.plain)
                 .pointingHandCursor()
                 .contextMenu {
+                    Button("展开全部项目") {
+                        let allCwds = Set(workspace.groupedThreads.map(\.cwd))
+                        workspace.expandedProjects.formUnion(allCwds)
+                    }
+                    Button("收起全部项目") {
+                        workspace.expandedProjects.removeAll()
+                    }
                     if !envTarget.isRemote && missingCount > 0 {
+                        Divider()
                         Button(workspace.hideMissingDirectories
                                ? "显示已删除目录的历史记录（\(missingCount) 个）"
                                : "隐藏已删除目录的历史记录") {
@@ -420,7 +428,9 @@ private struct EnvironmentTreeSection: View {
                 }
 
                 let groups = workspace.groupedThreads
+                let isSearching = !workspace.filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ForEach(groups, id: \.cwd) { group in
+                    let isExpanded = isSearching || workspace.expandedProjects.contains(group.cwd)
                     ProjectGroupRow(
                         envTarget: envTarget,
                         cwd: group.cwd,
@@ -428,13 +438,15 @@ private struct EnvironmentTreeSection: View {
                         existsOnDisk: group.existsOnDisk,
                         threads: group.items,
                         isArchivedView: workspace.showArchived,
-                        isFolded: workspace.foldedProjects.contains(group.cwd),
+                        isFolded: !isExpanded,
                         activeThreadId: isActiveEnvironment ? workspace.currentChat.threadId : nil,
                         onToggleFold: {
-                            if workspace.foldedProjects.contains(group.cwd) {
-                                workspace.foldedProjects.remove(group.cwd)
-                            } else {
-                                workspace.foldedProjects.insert(group.cwd)
+                            withAnimation(.snappy(duration: 0.16)) {
+                                if workspace.expandedProjects.contains(group.cwd) {
+                                    workspace.expandedProjects.remove(group.cwd)
+                                } else {
+                                    workspace.expandedProjects.insert(group.cwd)
+                                }
                             }
                         },
                         onNewChat: {
@@ -541,45 +553,53 @@ private struct ProjectGroupRow: View {
                 .help(existsOnDisk ? cwd : "\(cwd)\n（此目录已从磁盘删除，右键可清理历史记录或定位原上级目录）")
 
                 if !cwd.isEmpty {
-                    HStack(spacing: 2) {
-                        if existsOnDisk {
-                            Button(action: onOpenProjectTree) {
-                                Image(systemName: "list.bullet.indent")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(MacTheme.textSecondary)
-                                    .frame(width: 19, height: 19)
-                            }
-                            .buttonStyle(.plain)
-                            .macHover(cornerRadius: 4)
-                            .pointingHandCursor()
-                            .help("打开项目目录树")
-
-                            Button(action: onNewChat) {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(MacTheme.textSecondary)
-                                    .frame(width: 19, height: 19)
-                            }
-                            .buttonStyle(.plain)
-                            .macHover(cornerRadius: 4)
-                            .pointingHandCursor()
-                            .help("在此项目新建对话")
-                        } else {
-                            Button {
-                                model.deleteProjectThreads(cwd: cwd, in: envTarget)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(MacTheme.dangerRed)
-                                    .frame(width: 19, height: 19)
-                            }
-                            .buttonStyle(.plain)
-                            .macHover(cornerRadius: 4)
-                            .pointingHandCursor()
-                            .help("清理该已删除目录的全部 \(envTarget.agent.displayName) 历史记录")
+                    ZStack(alignment: .trailing) {
+                        if isFolded && !groupHovered {
+                            Text("\(threads.count)")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(MacTheme.textTertiary)
+                                .padding(.trailing, 4)
                         }
+                        HStack(spacing: 2) {
+                            if existsOnDisk {
+                                Button(action: onOpenProjectTree) {
+                                    Image(systemName: "list.bullet.indent")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(MacTheme.textSecondary)
+                                        .frame(width: 19, height: 19)
+                                }
+                                .buttonStyle(.plain)
+                                .macHover(cornerRadius: 4)
+                                .pointingHandCursor()
+                                .help("打开项目目录树")
+
+                                Button(action: onNewChat) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(MacTheme.textSecondary)
+                                        .frame(width: 19, height: 19)
+                                }
+                                .buttonStyle(.plain)
+                                .macHover(cornerRadius: 4)
+                                .pointingHandCursor()
+                                .help("在此项目新建对话")
+                            } else {
+                                Button {
+                                    model.deleteProjectThreads(cwd: cwd, in: envTarget)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(MacTheme.dangerRed)
+                                        .frame(width: 19, height: 19)
+                                }
+                                .buttonStyle(.plain)
+                                .macHover(cornerRadius: 4)
+                                .pointingHandCursor()
+                                .help("清理该已删除目录的全部 \(envTarget.agent.displayName) 历史记录")
+                            }
+                        }
+                        .opacity(groupHovered ? 1 : 0.001)
                     }
-                    .opacity(groupHovered ? 1 : 0.001)
                 }
             }
             .padding(.horizontal, 8)
