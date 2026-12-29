@@ -15,6 +15,18 @@ struct ComposerView: View {
         return workspace.models.first { $0.name == activeName }
     }
 
+    private func effortDisplayName(_ level: String) -> String {
+        switch level.lowercased() {
+        case "none": "None"
+        case "low": "Low"
+        case "medium": "Medium"
+        case "high": "High"
+        case "xhigh": "Extra"
+        case "max": "Max"
+        default: level
+        }
+    }
+
     private var canSend: Bool {
         !chat.isBusy && !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !chat.cwd.isEmpty && !workspace.showArchived
     }
@@ -57,25 +69,31 @@ struct ComposerView: View {
                     .buttonStyle(.plain)
                     .help(chat.cwd.isEmpty ? "选取项目目录" : chat.cwd)
 
-                    // Codex Model Menu (native macOS popover, no ugly <select>)
+                    // Model & Effort Menus (works for both Codex & Antigravity)
                     if !workspace.models.isEmpty {
+                        let activeModelLabel: String = {
+                            if let opt = selectedModelOption { return opt.label }
+                            return chat.overrideModel ?? chat.model ?? "默认模型"
+                        }()
                         Menu {
                             Button {
                                 chat.overrideModel = nil
                                 chat.effort = nil
                             } label: {
-                                Text(chat.model ?? "Codex 默认模型")
+                                Text("\(model.target.agent.displayName) 默认模型")
                             }
                             Divider()
                             ForEach(workspace.models) { opt in
                                 Button {
                                     chat.overrideModel = opt.name
-                                    chat.effort = nil
+                                    if let cur = chat.effort, !opt.efforts.contains(cur) {
+                                        chat.effort = nil
+                                    }
                                 } label: {
                                     if (chat.overrideModel ?? chat.model) == opt.name {
-                                        Label(opt.name, systemImage: "checkmark")
+                                        Label(opt.label, systemImage: "checkmark")
                                     } else {
-                                        Text(opt.name)
+                                        Text(opt.label)
                                     }
                                 }
                             }
@@ -83,7 +101,7 @@ struct ComposerView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: "cpu")
                                     .font(.system(size: 10.5))
-                                Text(chat.overrideModel ?? chat.model ?? "默认模型")
+                                Text(activeModelLabel)
                                     .font(.system(size: 11.5))
                                     .lineLimit(1)
                             }
@@ -96,23 +114,32 @@ struct ComposerView: View {
                         .fixedSize()
                         .disabled(chat.isBusy)
 
-                        if let opt = selectedModelOption, !opt.efforts.isEmpty {
+                        let availableEfforts: [String] = {
+                            if let opt = selectedModelOption { return opt.efforts }
+                            // For Antigravity default model before explicit selection, expose common thinking levels
+                            if model.target.agent == .agy, let firstWithEfforts = workspace.models.first(where: { !$0.efforts.isEmpty }) {
+                                return firstWithEfforts.efforts
+                            }
+                            return []
+                        }()
+                        if !availableEfforts.isEmpty {
                             Menu {
                                 Button("默认强度") { chat.effort = nil }
                                 Divider()
-                                ForEach(opt.efforts, id: \.self) { level in
+                                ForEach(availableEfforts, id: \.self) { level in
                                     Button {
                                         chat.effort = level
                                     } label: {
+                                        let label = effortDisplayName(level)
                                         if chat.effort == level {
-                                            Label(level, systemImage: "checkmark")
+                                            Label(label, systemImage: "checkmark")
                                         } else {
-                                            Text(level)
+                                            Text(label)
                                         }
                                     }
                                 }
                             } label: {
-                                Text(chat.effort ?? "默认强度")
+                                Text(chat.effort.map(effortDisplayName) ?? "默认强度")
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(MacTheme.textSecondary)
                                     .padding(.horizontal, 8)

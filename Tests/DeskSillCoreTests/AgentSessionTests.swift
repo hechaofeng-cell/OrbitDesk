@@ -286,4 +286,52 @@ struct AgentSessionTests {
         #expect(remoteStr.contains("--dangerously-skip-permissions"))
         #expect(!remoteStr.contains("--sandbox"))
     }
+
+    @Test("Parses agy models output into grouped base models with efforts and sends ACP config options")
+    func agyModelsParsingAndRPC() async throws {
+        let cliOutput = """
+        Fetching available models...
+        gemini-4-neon-high\tGemini Neon (High)
+        gemini-4-neon-xhigh\tGemini Neon (XHigh)
+        gemini-4-neon-low\tGemini Neon (Low)
+        gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+        claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
+        claude-opus-5-5-high\tClaude Opus 5.5 (High)
+        """
+        let parsed = AgentProtocolParser.agyModelOptions(fromCLIOutput: cliOutput)
+        #expect(parsed.count == 3)
+        #expect(parsed[0].name == "gemini-4-neon")
+        #expect(parsed[0].label == "Gemini Neon")
+        #expect(parsed[0].efforts == ["low", "high", "xhigh"])
+        #expect(parsed[1].name == "gemini-pro-orchestrator-neon")
+        #expect(parsed[1].efforts.isEmpty)
+        #expect(parsed[2].name == "claude-opus-5-5")
+        #expect(parsed[2].label == "Claude Opus 5.5")
+        #expect(parsed[2].efforts == ["medium", "high"])
+
+        // Verify AgentSession sends session/set_config_option for both model and thought_level
+        let transport = MockAgentTransport { packet, reply in
+            guard let id = packet["id"], let method = packet["method"] as? String else { return }
+            if method == "session/new" {
+                reply(["id": id, "result": ["sessionId": "agy-s1"]])
+            } else {
+                reply(["id": id, "result": [:]])
+            }
+        }
+        let req = AgentRequest(
+            target: AgentTarget(agent: .agy, host: ""),
+            action: .send(id: nil, cwd: "/tmp", message: "hi", permissionMode: .autoApprove, model: "claude-opus-5-5", effort: "high")
+        )
+        _ = try await AgentSession(request: req, transport: transport, emit: { _ in }, confirm: { _ in false }).run()
+
+        let cfgCalls = transport.receivedPackets.filter { ($0["method"] as? String) == "session/set_config_option" }
+        let configs = Dictionary(uniqueKeysWithValues: cfgCalls.compactMap { pkt -> (String, String)? in
+            guard let p = pkt["params"] as? [String: Any],
+                  let k = p["configId"] as? String,
+                  let v = p["value"] as? String else { return nil }
+            return (k, v)
+        })
+        #expect(configs["model"] == "claude-opus-5-5")
+        #expect(configs["thought_level"] == "high")
+    }
 }

@@ -889,7 +889,7 @@ final class AppModel {
         if !more {
             let cached = hydrateWorkspaceFromCache(for: tgt, replaceExisting: ws.threads.isEmpty)
             if !force, let cached, cached.isFresh(ttl: ThreadCacheStore.defaultTTL) {
-                if tgt.agent == .codex && ws.models.isEmpty {
+                if ws.models.isEmpty {
                     loadModelsIfNeeded(for: tgt)
                 }
                 return
@@ -986,7 +986,7 @@ final class AppModel {
                 )
                 self.threadCache.save(snap, for: cKey)
 
-                if tgt.agent == .codex && !useArchived && ws.models.isEmpty {
+                if !useArchived && ws.models.isEmpty {
                     self.loadModelsIfNeeded(for: tgt)
                 }
             } catch {
@@ -1064,17 +1064,30 @@ final class AppModel {
     }
 
     private func loadModelsIfNeeded(for tgt: AgentTarget) {
-        guard tgt.agent == .codex, !modelLoadInFlight.contains(tgt) else { return }
+        guard !modelLoadInFlight.contains(tgt) else { return }
+        if tgt.isRemote && connections[tgt.host] == nil { return }
         modelLoadInFlight.insert(tgt)
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.modelLoadInFlight.remove(tgt) }
             do {
-                let res = try await self.runPooledAgentRequest(AgentRequest(target: tgt, action: .listModels))
-                if let models = res.models, !models.isEmpty {
+                let models: [ModelOption]
+                if tgt.agent == .codex {
+                    let res = try await self.runPooledAgentRequest(AgentRequest(target: tgt, action: .listModels))
+                    models = res.models ?? []
+                } else {
+                    let sock: String? = tgt.isRemote ? try await self.remoteManager.socket(for: tgt.host) : nil
+                    let remoteBin = tgt.isRemote ? self.connections[tgt.host]?.agyPath : nil
+                    models = try await AgentSession.listAgyModels(
+                        host: tgt.host,
+                        socket: sock,
+                        remoteBinaryPath: remoteBin
+                    )
+                }
+                if !models.isEmpty {
                     let ws = self.workspace(for: tgt)
                     ws.models = models
-                    self.threadCache.mutateSnapshots(host: tgt.host, agent: .codex) { snap in
+                    self.threadCache.mutateSnapshots(host: tgt.host, agent: tgt.agent) { snap in
                         snap.models = models
                     }
                 }

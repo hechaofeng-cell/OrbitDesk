@@ -233,6 +233,62 @@ public enum AgentProtocolParser {
             return ModelOption(name: name, efforts: efforts)
         }
     }
+
+    /// Parses `agy models` tab-separated output (`<modelId>\t<Display Name>`) into grouped `ModelOption` entries
+    /// with reasoning/thinking effort tiers (`low`, `medium`, `high`, `xhigh`, `max`).
+    public static func agyModelOptions(fromCLIOutput output: String) -> [ModelOption] {
+        let effortOrder = ["low", "medium", "high", "xhigh", "max"]
+        let effortSuffixes: [(idSuffix: String, effort: String)] = [
+            ("-xhigh", "xhigh"),
+            ("-medium", "medium"),
+            ("-high", "high"),
+            ("-low", "low"),
+            ("-max", "max")
+        ]
+
+        var order: [String] = []
+        var labels: [String: String] = [:]
+        var effortsMap: [String: Set<String>] = [:]
+
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, line.contains("\t") else { continue }
+            let parts = line.split(separator: "\t", maxSplits: 1).map { String($0).trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2, !parts[0].isEmpty else { continue }
+            let rawId = parts[0]
+            let rawLabel = parts[1]
+
+            var baseId = rawId
+            var matchedEffort: String?
+            for item in effortSuffixes where rawId.hasSuffix(item.idSuffix) {
+                baseId = String(rawId.dropLast(item.idSuffix.count))
+                matchedEffort = item.effort
+                break
+            }
+
+            let cleanedLabel: String
+            if matchedEffort != nil,
+               let parenRange = rawLabel.range(of: #"\s*\((Low|Medium|High|XHigh|Extra|Max)\)$"#, options: [.regularExpression, .caseInsensitive]) {
+                cleanedLabel = String(rawLabel[..<parenRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            } else {
+                cleanedLabel = rawLabel
+            }
+
+            if labels[baseId] == nil {
+                order.append(baseId)
+                labels[baseId] = cleanedLabel.isEmpty ? baseId : cleanedLabel
+            }
+            if let eff = matchedEffort {
+                effortsMap[baseId, default: []].insert(eff)
+            }
+        }
+
+        return order.map { id in
+            let available = effortsMap[id] ?? []
+            let sortedEfforts = effortOrder.filter { available.contains($0) }
+            return ModelOption(name: id, displayName: labels[id], efforts: sortedEfforts)
+        }
+    }
 }
 
 public final class AgentSession: @unchecked Sendable {
@@ -518,6 +574,29 @@ public final class AgentSession: @unchecked Sendable {
                     "sessionId": resolvedSession,
                     "modeId": agyModeId
                 ])
+                if let model, !model.isEmpty {
+                    do {
+                        _ = try await sendRequest(method: "session/set_config_option", params: [
+                            "sessionId": resolvedSession,
+                            "configId": "model",
+                            "value": model
+                        ])
+                    } catch {
+                        // Fallback for older ACP versions that only support `session/set_model`
+                        let combinedId = (effort?.isEmpty == false) ? "\(model)-\(effort!)" : model
+                        _ = try? await sendRequest(method: "session/set_model", params: [
+                            "sessionId": resolvedSession,
+                            "modelId": combinedId
+                        ])
+                    }
+                }
+                if let effort, !effort.isEmpty {
+                    _ = try? await sendRequest(method: "session/set_config_option", params: [
+                        "sessionId": resolvedSession,
+                        "configId": "thought_level",
+                        "value": effort
+                    ])
+                }
             }
 
             guard !resolvedSession.isEmpty else {
@@ -576,6 +655,69 @@ public final class AgentSession: @unchecked Sendable {
     public func close(reason: String = "已停止") {
         queue.async {
             self.closeOnQueue(reason: reason)
+        }
+    }
+
+    /// Lists available Antigravity models via `agy models` (local or over SSH) without creating an empty ACP session.
+    public static func listAgyModels(
+        host: String,
+        socket: String?,
+        remoteBinaryPath: String? = nil
+    ) async throws -> [ModelOption] {
+        let executable: String
+        let args: [String]
+        if !host.isEmpty {
+            guard let socket, !socket.isEmpty else {
+                throw CoreError("请先连接远程 SSH 主机。")
+            }
+            let remoteCmd: String
+            if let remoteBinaryPath, SSHConfig.isSafeRemoteBinaryPath(remoteBinaryPath) {
+                let binDir = (remoteBinaryPath as NSString).deletingLastPathComponent
+                let dirExport = SSHConfig.isSafeRemoteBinaryPath(binDir)
+                    ? "export PATH=\(SSHConfig.shellSingleQuote(binDir)):\"$PATH\"; "
+                    : ""
+                remoteCmd = "\(dirExport)exec \(SSHConfig.shellSingleQuote(remoteBinaryPath)) models"
+            } else {
+                remoteCmd = SSHConfig.remotePathExport + "exec agy models"
+            }
+            executable = "/usr/bin/ssh"
+            args = try SSHConfig.sshArgs(host: host, socket: socket) + [remoteCmd]
+        } else {
+            guard let localBin = SSHConfig.resolveLocalCLI(.agy) else {
+                throw CoreError("找不到本机 agy CLI。")
+            }
+            executable = localBin
+            args = ["models"]
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: executable)
+                proc.arguments = args
+                var env = ProcessInfo.processInfo.environment
+                env["PATH"] = SSHConfig.searchDirectories.joined(separator: ":")
+                proc.environment = env
+                let outPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = Pipe()
+
+                let timer = DispatchWorkItem { if proc.isRunning { proc.terminate() } }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: timer)
+
+                do {
+                    try proc.run()
+                    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    proc.waitUntilExit()
+                    timer.cancel()
+                    let text = String(data: data, encoding: .utf8) ?? ""
+                    let models = AgentProtocolParser.agyModelOptions(fromCLIOutput: text)
+                    continuation.resume(returning: models)
+                } catch {
+                    timer.cancel()
+                    continuation.resume(throwing: error)
+                }
+            }
         }
     }
 

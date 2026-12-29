@@ -159,11 +159,18 @@ public struct ChatEvent: Sendable {
 
 public struct ModelOption: Identifiable, Hashable, Codable, Sendable {
     public var name: String
+    public var displayName: String?
     public var efforts: [String]
     public var id: String { name }
 
-    public init(name: String, efforts: [String]) {
+    public var label: String {
+        if let displayName, !displayName.isEmpty { return displayName }
+        return name
+    }
+
+    public init(name: String, displayName: String? = nil, efforts: [String]) {
         self.name = name
+        self.displayName = displayName
         self.efforts = efforts
     }
 }
