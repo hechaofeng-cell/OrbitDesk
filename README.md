@@ -1,8 +1,10 @@
-# OrbitDesk（原生 macOS 版）
+<img src="assets/OrbitDesk.png" width="112" alt="OrbitDesk">
 
-基于 **SwiftUI + AppKit + PDFKit + QuickLook + WKWebView** 从零重构的纯原生 macOS 多智能体桌面工作台（成品 `.app` 约 **13 MB**、**零外部 Swift 依赖**，彻底告别 Electron）。
+# OrbitDesk
 
-围绕 **本机 + SSH 远端 Agent 工作流**、**同窗口多智能体协作** 与 **文档联调检查器** 设计。
+OrbitDesk 是一款由 **[hechaofeng-cell](https://github.com/hechaofeng-cell)** 独立开发的原生 macOS 多智能体工作台。
+
+在同一个窗口中连接本机和 SSH 远端项目，让多个智能体协作处理任务，随时查看代码、批注文档或记录笔记。
 
 ## 核心特性
 
@@ -61,10 +63,8 @@ chmod +x scripts/build-app.sh
 
 如需重新生成 Word 编辑器资源，在仓库根目录运行 `npm ci` 和 `npm run build:word`。
 
-## 致谢
+## 作者与许可
 
-项目灵感来自 [DeskSill](https://github.com/mmmmiss/DeskSill)，应用图标沿用该项目的资源。
+Copyright © 2026 hechaofeng-cell
 
-## License
-
-MIT
+OrbitDesk 采用 [MIT 许可证](LICENSE)。内置 Word 编辑器所用的开源组件及其许可见[第三方声明](THIRD_PARTY_NOTICES.txt)。

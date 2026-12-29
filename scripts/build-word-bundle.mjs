@@ -121,6 +121,8 @@ const result = await esbuild.build({
     sourcefile: 'word-bridge-entry.js'
   },
   bundle: true,
+  metafile: true,
+  absWorkingDir: macRoot,
   minify: true,
   write: false,
   format: 'iife',
@@ -140,3 +142,27 @@ const html = `<!doctype html><html lang="zh-CN"><meta charset="UTF-8">
 fs.mkdirSync(path.dirname(outPath), { recursive: true });
 fs.writeFileSync(outPath, html, 'utf8');
 console.log(`Built ${outPath} (${(Buffer.byteLength(html) / 1024).toFixed(1)} KB)`);
+
+// Collect notices only for packages that contributed to the offline editor.
+const packages = new Set();
+for (const input of Object.keys(result.metafile.inputs)) {
+  const dir = input.match(/^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//)?.[1];
+  if (dir) packages.add(dir);
+}
+const notices = ['OrbitDesk – Third-party notices for the offline Word editor'];
+for (const dir of [...packages].sort()) {
+  const root = path.join(macRoot, dir);
+  const read = file => fs.readFileSync(path.join(root, file), 'utf8').replace(/\r\n?/g, '\n').trim();
+  const pkg = JSON.parse(read('package.json'));
+  const files = fs.readdirSync(root).filter(name => /^(license|licence|notice|copying)\b/i.test(name));
+  if (!files.length) throw new Error('Missing license for ' + pkg.name);
+  notices.push('============================================================\n' +
+    pkg.name + ' ' + pkg.version + ' (' + pkg.license + ')', ...files.map(read));
+  if (pkg.name === 'pako') {
+    const header = read('lib/zlib/inflate.js').match(/\/\/ \(C\)[\s\S]*?(?=\n\s*\n)/);
+    if (!header) throw new Error('Missing zlib notice');
+    notices.push(header[0]);
+  }
+}
+fs.writeFileSync(path.join(macRoot, 'THIRD_PARTY_NOTICES.txt'),
+  notices.join('\n\n').replace(/[ \t]+$/gm, '') + '\n');

@@ -32,9 +32,7 @@ if [ -d "$RESOURCE_BUNDLE" ]; then
   cp -R "$RESOURCE_BUNDLE" "$APP_BUNDLE/Contents/Resources/"
 fi
 
-if [ -f "$MAC_ROOT/assets/AppIcon.icns" ]; then
-  cp "$MAC_ROOT/assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-fi
+cp "$MAC_ROOT/assets/AppIcon.icns" "$MAC_ROOT/LICENSE" "$MAC_ROOT/THIRD_PARTY_NOTICES.txt" "$APP_BUNDLE/Contents/Resources/"
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
