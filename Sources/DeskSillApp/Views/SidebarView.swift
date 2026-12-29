@@ -119,29 +119,71 @@ struct SidebarView: View {
                     }
                 }
 
-                // Quiet macOS Search Field
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11))
-                        .foregroundStyle(MacTheme.textTertiary)
-                    TextField("搜索项目、路径或对话", text: $activeWs.filterText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                    if !activeWs.filterText.isEmpty {
-                        Button {
-                            activeWs.filterText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(MacTheme.textTertiary)
+                // Quiet macOS Search Field + Project Filter Popover Button
+                HStack(spacing: 5) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 11))
+                            .foregroundStyle(MacTheme.textTertiary)
+                        TextField("搜索项目、路径或对话", text: $activeWs.filterText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12))
+                        if !activeWs.filterText.isEmpty {
+                            Button {
+                                activeWs.filterText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(MacTheme.textTertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .pointingHandCursor()
                         }
-                        .buttonStyle(.plain)
-                        .pointingHandCursor()
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(MacTheme.subtleFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                    let hasCustomFilter = model.preferences.projectFilter.hasCustomActiveFilters && !model.showAllProjectsOverride
+                    Button {
+                        model.showProjectFilterPopover.toggle()
+                    } label: {
+                        Image(systemName: hasCustomFilter ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(model.showAllProjectsOverride ? MacTheme.editAmber : (hasCustomFilter ? Color.accentColor : MacTheme.textSecondary))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .macHover(cornerRadius: 6)
+                    .pointingHandCursor()
+                    .help(model.showAllProjectsOverride ? "当前正在临时显示全部项目（点按管理筛选）" : "筛选项目与管理隐藏目录")
+                    .popover(isPresented: $model.showProjectFilterPopover, arrowEdge: .bottom) {
+                        ProjectFilterPopover()
+                            .environment(model)
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(MacTheme.subtleFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                if model.showAllProjectsOverride {
+                    HStack(spacing: 6) {
+                        Image(systemName: "eye")
+                            .font(.system(size: 10))
+                            .foregroundStyle(MacTheme.editAmber)
+                        Text("正在预览全部项目")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(MacTheme.textSecondary)
+                        Spacer(minLength: 4)
+                        Button("恢复筛选") {
+                            model.showAllProjectsOverride = false
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(MacTheme.editAmber)
+                        .pointingHandCursor()
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(MacTheme.editAmber.opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
             }
             .padding(.horizontal, 10)
             .padding(.bottom, 8)
@@ -279,6 +321,7 @@ private struct EnvironmentTreeSection: View {
     var body: some View {
         let missingCount = workspace.missingDirectoryCount
         let isRemoteConnected = !envTarget.isRemote || model.connections[envTarget.host] != nil
+        let filterResult = model.projectFilterResult(for: envTarget)
 
         VStack(alignment: .leading, spacing: 2) {
             // Environment Tree Header
@@ -313,7 +356,7 @@ private struct EnvironmentTreeSection: View {
                                 .foregroundStyle(isActiveEnvironment ? MacTheme.textPrimary : MacTheme.textSecondary)
                         }
 
-                        Text("· \(workspace.visibleThreadCount)")
+                        Text("· \(filterResult.visibleThreadCount)")
                             .font(.system(size: 11))
                             .foregroundStyle(MacTheme.textTertiary)
 
@@ -325,18 +368,21 @@ private struct EnvironmentTreeSection: View {
                 .pointingHandCursor()
                 .contextMenu {
                     Button("展开全部项目") {
-                        let allCwds = Set(workspace.groupedThreads.map(\.cwd))
+                        let allCwds = Set(filterResult.groups.map(\.cwd))
                         workspace.expandedProjects.formUnion(allCwds)
                     }
                     Button("收起全部项目") {
                         workspace.expandedProjects.removeAll()
                     }
+                    Divider()
+                    Button("筛选项目与管理隐藏…") {
+                        model.showProjectFilterPopover = true
+                    }
                     if !envTarget.isRemote && missingCount > 0 {
-                        Divider()
-                        Button(workspace.hideMissingDirectories
+                        Button(model.preferences.projectFilter.hideMissingDirectories
                                ? "显示已删除目录的历史记录（\(missingCount) 个）"
                                : "隐藏已删除目录的历史记录") {
-                            workspace.hideMissingDirectories.toggle()
+                            model.updateProjectFilter { $0.hideMissingDirectories.toggle() }
                         }
                     }
                 }
@@ -427,16 +473,13 @@ private struct EnvironmentTreeSection: View {
                     .padding(.vertical, 3)
                 }
 
-                let groups = workspace.groupedThreads
+                let groups = filterResult.groups
                 let isSearching = !workspace.filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ForEach(groups, id: \.cwd) { group in
+                ForEach(groups) { group in
                     let isExpanded = isSearching || workspace.expandedProjects.contains(group.cwd)
                     ProjectGroupRow(
                         envTarget: envTarget,
-                        cwd: group.cwd,
-                        folderName: group.folderName,
-                        existsOnDisk: group.existsOnDisk,
-                        threads: group.items,
+                        group: group,
                         isArchivedView: workspace.showArchived,
                         isFolded: !isExpanded,
                         activeThreadId: isActiveEnvironment ? workspace.currentChat.threadId : nil,
@@ -468,11 +511,50 @@ private struct EnvironmentTreeSection: View {
                 }
 
                 if !workspace.isLoadingList && groups.isEmpty && workspace.listError.isEmpty {
-                    Text(workspace.filterText.isEmpty ? "暂无会话" : "无匹配结果")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(MacTheme.textTertiary)
+                    if !isSearching && filterResult.filteredOutProjectCount > 0 {
+                        HStack(spacing: 6) {
+                            Text("已隐藏 \(filterResult.filteredOutProjectCount) 个目录")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(MacTheme.textTertiary)
+                            Button("调整筛选") {
+                                model.showProjectFilterPopover = true
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .pointingHandCursor()
+                        }
                         .padding(.leading, 26)
                         .padding(.vertical, 8)
+                    } else {
+                        Text(isSearching ? "无匹配结果" : "暂无会话")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(MacTheme.textTertiary)
+                            .padding(.leading, 26)
+                            .padding(.vertical, 8)
+                    }
+                } else if !groups.isEmpty && filterResult.filteredOutProjectCount > 0 {
+                    Button {
+                        model.showProjectFilterPopover = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "eye.slash")
+                                .font(.system(size: 9.5))
+                            Text("已筛选隐藏 \(filterResult.filteredOutProjectCount) 个不常用/临时目录")
+                                .font(.system(size: 10.5))
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                        }
+                        .foregroundStyle(MacTheme.textTertiary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                        .macHover(cornerRadius: 6)
+                        .pointingHandCursor()
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 6)
+                    .help("点按打开项目筛选，可预览或恢复被隐藏的目录")
                 }
 
                 if workspace.cursor != nil {
@@ -498,10 +580,7 @@ private struct EnvironmentTreeSection: View {
 private struct ProjectGroupRow: View {
     @Environment(AppModel.self) private var model
     let envTarget: AgentTarget
-    let cwd: String
-    let folderName: String
-    let existsOnDisk: Bool
-    let threads: [ThreadSummary]
+    let group: ProjectGroup
     let isArchivedView: Bool
     let isFolded: Bool
     let activeThreadId: String?
@@ -512,7 +591,13 @@ private struct ProjectGroupRow: View {
 
     @State private var groupHovered = false
 
+    private var cwd: String { group.cwd }
+    private var folderName: String { group.folderName }
+    private var existsOnDisk: Bool { group.existsOnDisk }
+    private var threads: [ThreadSummary] { group.items }
+
     var body: some View {
+        let isPreviewHidden = model.showAllProjectsOverride && (group.isExplicitlyHidden || group.isTempOrScratch)
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 5) {
                 Button(action: onToggleFold) {
@@ -534,6 +619,13 @@ private struct ProjectGroupRow: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
 
+                            if group.isPinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 8.5))
+                                    .foregroundStyle(Color.accentColor.opacity(0.85))
+                                    .help("已置顶项目")
+                            }
+
                             if !existsOnDisk {
                                 Text("已删")
                                     .font(.system(size: 9.5, weight: .medium))
@@ -541,6 +633,13 @@ private struct ProjectGroupRow: View {
                                     .padding(.horizontal, 4)
                                     .padding(.vertical, 0.5)
                                     .background(MacTheme.editAmber.opacity(0.14), in: Capsule())
+                            } else if isPreviewHidden {
+                                Text(group.isExplicitlyHidden ? "已隐藏" : "临时")
+                                    .font(.system(size: 9, weight: .medium))
+                                    .foregroundStyle(MacTheme.textTertiary)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 0.5)
+                                    .background(MacTheme.subtleFill, in: Capsule())
                             }
                         }
 
@@ -602,6 +701,7 @@ private struct ProjectGroupRow: View {
                     }
                 }
             }
+            .opacity(isPreviewHidden ? 0.65 : 1)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .macHover(cornerRadius: 7)
@@ -628,6 +728,14 @@ private struct ProjectGroupRow: View {
 
     @ViewBuilder
     private var projectContextMenu: some View {
+        if !cwd.isEmpty {
+            Button {
+                model.togglePinProject(host: envTarget.host, cwd: cwd)
+            } label: {
+                Label(group.isPinned ? "取消置顶" : "置顶此项目", systemImage: group.isPinned ? "pin.slash" : "pin")
+            }
+            Divider()
+        }
         if existsOnDisk {
             Button("在此项目新建对话") { onNewChat() }
             Button("在右侧打开目录树") { onOpenProjectTree() }
@@ -639,6 +747,33 @@ private struct ProjectGroupRow: View {
         }
         if !cwd.isEmpty {
             Button("拷贝完整路径") { model.copyText(cwd) }
+            Divider()
+            let exactKey = ProjectFilterEngine.projectKey(host: envTarget.host, cwd: cwd)
+            if model.preferences.projectFilter.hiddenProjects.contains(exactKey) {
+                Button {
+                    model.unhideProject(host: envTarget.host, cwd: cwd)
+                } label: {
+                    Label("取消隐藏此项目", systemImage: "eye")
+                }
+            } else if group.isExplicitlyHidden {
+                Button("在筛选菜单管理忽略目录…") {
+                    model.showProjectFilterPopover = true
+                }
+            } else {
+                Button {
+                    model.hideProject(host: envTarget.host, cwd: cwd)
+                } label: {
+                    Label("隐藏此项目（不删历史）", systemImage: "eye.slash")
+                }
+                if let parentDir = ProjectFilterEngine.hideableParentDirectory(for: cwd) {
+                    let parentName = (parentDir as NSString).lastPathComponent
+                    Button {
+                        model.hideParentDirectory(host: envTarget.host, parentDir: parentDir)
+                    } label: {
+                        Label("隐藏父目录「\(parentName)」下的全部项目", systemImage: "folder.badge.minus")
+                    }
+                }
+            }
         }
         if !threads.isEmpty {
             Divider()
@@ -651,6 +786,204 @@ private struct ProjectGroupRow: View {
                 model.deleteProjectThreads(cwd: cwd, in: envTarget)
             }
         }
+    }
+}
+
+private struct ProjectFilterPopover: View {
+    @Environment(AppModel.self) private var model
+
+    private var filter: ProjectFilterPreferences {
+        model.preferences.projectFilter
+    }
+
+    var body: some View {
+        @Bindable var model = model
+
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Text("项目筛选")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                if filter.hasNonDefaultFilterSettings || model.showAllProjectsOverride {
+                    Button("恢复默认") {
+                        model.resetProjectFiltersToDefault()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .pointingHandCursor()
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("隐藏临时与一次性目录", isOn: Binding(
+                        get: { filter.hideTempAndScratch },
+                        set: { val in model.updateProjectFilter { $0.hideTempAndScratch = val } }
+                    ))
+                    .font(.system(size: 12))
+                    .toggleStyle(.checkbox)
+                    Text("自动过滤 /tmp、Codex 日期聊天目录及内部空目录")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(MacTheme.textTertiary)
+                        .padding(.leading, 18)
+                }
+
+                Toggle("隐藏已删除的本机目录", isOn: Binding(
+                    get: { filter.hideMissingDirectories },
+                    set: { val in model.updateProjectFilter { $0.hideMissingDirectories = val } }
+                ))
+                .font(.system(size: 12))
+                .toggleStyle(.checkbox)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("仅显示置顶项目（\(filter.pinnedProjects.count)）", isOn: Binding(
+                        get: { filter.onlyPinned },
+                        set: { val in model.updateProjectFilter { $0.onlyPinned = val } }
+                    ))
+                    .font(.system(size: 12))
+                    .toggleStyle(.checkbox)
+                    if filter.pinnedProjects.isEmpty {
+                        Text("右键任意项目可置顶，置顶项目永不被自动隐藏")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(MacTheme.textTertiary)
+                            .padding(.leading, 18)
+                    }
+                }
+
+                Toggle("仅显示多会话项目（≥2 条）", isOn: Binding(
+                    get: { filter.hideSingleThreadProjects },
+                    set: { val in model.updateProjectFilter { $0.hideSingleThreadProjects = val } }
+                ))
+                .font(.system(size: 12))
+                .toggleStyle(.checkbox)
+            }
+
+            HStack(spacing: 8) {
+                Text("活跃时间")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MacTheme.textSecondary)
+                Picker("活跃时间", selection: Binding(
+                    get: { filter.recentDaysLimit },
+                    set: { val in model.updateProjectFilter { $0.recentDaysLimit = val } }
+                )) {
+                    Text("不限").tag(0)
+                    Text("近 7 天").tag(7)
+                    Text("近 30 天").tag(30)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.mini)
+            }
+
+            Divider().opacity(0.6)
+
+            Toggle("暂时显示全部项目（预览模式）", isOn: $model.showAllProjectsOverride)
+                .font(.system(size: 12))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+
+            Divider().opacity(0.6)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("手动隐藏与忽略目录")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(MacTheme.textSecondary)
+                    Spacer()
+                    if filter.hiddenRuleCount > 0 {
+                        Button("全部恢复") {
+                            model.clearHiddenProjectRules()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.accentColor)
+                        .pointingHandCursor()
+                    }
+                }
+
+                if filter.hiddenRuleCount > 0 {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(filter.ignoredPrefixes, id: \.self) { key in
+                                let parsed = ProjectFilterEngine.parseProjectKey(key)
+                                HStack(spacing: 6) {
+                                    Image(systemName: "folder.badge.minus")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(MacTheme.editAmber)
+                                    Text(ProjectFilterEngine.displayLabel(forKey: key))
+                                        .font(.system(size: 11.5))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Text("整目录")
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(MacTheme.textTertiary)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 0.5)
+                                        .background(MacTheme.subtleFill, in: Capsule())
+                                    Spacer(minLength: 4)
+                                    Button {
+                                        model.removeIgnoredPrefix(key: key)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(MacTheme.textTertiary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .pointingHandCursor()
+                                    .help("取消忽略此目录")
+                                }
+                                .help(parsed.path)
+                            }
+
+                            ForEach(filter.hiddenProjects, id: \.self) { key in
+                                let parsed = ProjectFilterEngine.parseProjectKey(key)
+                                HStack(spacing: 6) {
+                                    Image(systemName: "eye.slash")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(MacTheme.textTertiary)
+                                    Text(ProjectFilterEngine.displayLabel(forKey: key))
+                                        .font(.system(size: 11.5))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    Button {
+                                        model.unhideProject(key: key)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(MacTheme.textTertiary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .pointingHandCursor()
+                                    .help("恢复显示此项目")
+                                }
+                                .help(parsed.path)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 120)
+                } else {
+                    Text("右键项目可「隐藏此项目」或「隐藏整个父目录」")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(MacTheme.textTertiary)
+                }
+
+                Button {
+                    model.showProjectFilterPopover = false
+                    model.chooseIgnoredLocalPrefix()
+                } label: {
+                    Label("添加要忽略的本机父目录…", systemImage: "folder.badge.minus")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .pointingHandCursor()
+                .padding(.top, 2)
+            }
+        }
+        .padding(14)
+        .frame(width: 300)
     }
 }
 

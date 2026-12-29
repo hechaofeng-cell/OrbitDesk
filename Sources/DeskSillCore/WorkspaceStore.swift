@@ -21,19 +21,22 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var keepRunningInBackground: Bool
     public var inspectorWidth: Double
     public var agyDataSource: AgyDataSource
+    public var projectFilter: ProjectFilterPreferences
 
     public init(
         workspaceDirectory: String = AppPreferences.defaultWorkspaceDirectory(),
         appearance: AppearanceMode = .system,
         keepRunningInBackground: Bool = true,
         inspectorWidth: Double = 520,
-        agyDataSource: AgyDataSource = .all
+        agyDataSource: AgyDataSource = .all,
+        projectFilter: ProjectFilterPreferences = ProjectFilterPreferences()
     ) {
         self.workspaceDirectory = workspaceDirectory
         self.appearance = appearance
         self.keepRunningInBackground = keepRunningInBackground
         self.inspectorWidth = inspectorWidth
         self.agyDataSource = agyDataSource
+        self.projectFilter = projectFilter
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -42,6 +45,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case keepRunningInBackground
         case inspectorWidth
         case agyDataSource
+        case projectFilter
     }
 
     public init(from decoder: Decoder) throws {
@@ -51,6 +55,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.keepRunningInBackground = try c.decodeIfPresent(Bool.self, forKey: .keepRunningInBackground) ?? true
         self.inspectorWidth = try c.decodeIfPresent(Double.self, forKey: .inspectorWidth) ?? 520
         self.agyDataSource = try c.decodeIfPresent(AgyDataSource.self, forKey: .agyDataSource) ?? .all
+        self.projectFilter = try c.decodeIfPresent(ProjectFilterPreferences.self, forKey: .projectFilter) ?? ProjectFilterPreferences()
     }
 
     public static func defaultWorkspaceDirectory() -> String {

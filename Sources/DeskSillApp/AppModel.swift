@@ -101,7 +101,6 @@ final class TargetWorkspace: Identifiable {
     var threads: [ThreadSummary] = []
     var cursor: String?
     var showArchived: Bool = false
-    var hideMissingDirectories: Bool = true
     var filterText: String = ""
     var isLoadingList: Bool = false
     var listError: String = ""
@@ -150,38 +149,6 @@ final class TargetWorkspace: Identifiable {
         }
     }
 
-    var groupedThreads: [(cwd: String, folderName: String, existsOnDisk: Bool, items: [ThreadSummary])] {
-        let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let isLocal = !target.isRemote
-        var order: [String] = []
-        var map: [String: [ThreadSummary]] = [:]
-
-        for t in threads {
-            if !query.isEmpty && !(t.title + " " + t.cwd).lowercased().contains(query) {
-                continue
-            }
-            let exists = !isLocal || (directoryExistsCache[t.cwd] ?? true)
-            if isLocal && hideMissingDirectories && !exists {
-                continue
-            }
-            if map[t.cwd] == nil {
-                order.append(t.cwd)
-                map[t.cwd] = []
-            }
-            map[t.cwd]?.append(t)
-        }
-        return order.map { cwd in
-            let name = map[cwd]?.first?.folderName ?? cwd
-            let exists = !isLocal || (directoryExistsCache[cwd] ?? true)
-            return (cwd: cwd, folderName: name, existsOnDisk: exists, items: map[cwd] ?? [])
-        }
-    }
-
-    var visibleThreadCount: Int {
-        guard !target.isRemote && hideMissingDirectories else { return threads.count }
-        return threads.filter { directoryExistsCache[$0.cwd] ?? true }.count
-    }
-
     var missingDirectoryCount: Int {
         guard !target.isRemote else { return 0 }
         let uniqueCwds = Set(threads.map(\.cwd))
@@ -216,6 +183,8 @@ final class AppModel {
     var collabRemoteFolderHost: String? = nil
     var showSidebar: Bool = true
     var showCommandPalette: Bool = false
+    var showProjectFilterPopover: Bool = false
+    var showAllProjectsOverride: Bool = false
     var activeMode: WorkspaceMode = .agent
     var saveTriggerCount: Int = 0
 
@@ -677,6 +646,125 @@ final class AppModel {
         statusBanner = "已清空本地会话缓存"
     }
 
+    // MARK: - Sidebar Project Filtering, Pinning & Hiding
+
+    func projectFilterResult(for envTarget: AgentTarget) -> ProjectFilterResult {
+        let ws = workspace(for: envTarget)
+        return ProjectFilterEngine.filterAndGroup(
+            threads: ws.threads,
+            target: envTarget,
+            filterText: ws.filterText,
+            preferences: preferences.projectFilter,
+            directoryExistsCache: ws.directoryExistsCache,
+            showAllOverride: showAllProjectsOverride
+        )
+    }
+
+    func updateProjectFilter(_ mutate: (inout ProjectFilterPreferences) -> Void) {
+        updatePreferences { mutate(&$0.projectFilter) }
+    }
+
+    func isProjectPinned(host: String, cwd: String) -> Bool {
+        let key = ProjectFilterEngine.projectKey(host: host, cwd: cwd)
+        return preferences.projectFilter.pinnedProjects.contains(key)
+    }
+
+    func togglePinProject(host: String, cwd: String) {
+        let key = ProjectFilterEngine.projectKey(host: host, cwd: cwd)
+        let label = ProjectFilterEngine.displayLabel(forKey: key)
+        var nowPinned = false
+        updateProjectFilter { filter in
+            if let idx = filter.pinnedProjects.firstIndex(of: key) {
+                filter.pinnedProjects.remove(at: idx)
+                nowPinned = false
+            } else {
+                filter.pinnedProjects.append(key)
+                filter.hiddenProjects.removeAll { $0 == key }
+                nowPinned = true
+            }
+        }
+        statusBanner = nowPinned ? "已置顶项目「\(label)」" : "已取消置顶「\(label)」"
+    }
+
+    func hideProject(host: String, cwd: String) {
+        let key = ProjectFilterEngine.projectKey(host: host, cwd: cwd)
+        let label = ProjectFilterEngine.displayLabel(forKey: key)
+        updateProjectFilter { filter in
+            filter.pinnedProjects.removeAll { $0 == key }
+            if !filter.hiddenProjects.contains(key) {
+                filter.hiddenProjects.append(key)
+            }
+        }
+        statusBanner = "已隐藏项目「\(label)」（历史未删除，可在筛选菜单恢复）"
+    }
+
+    func unhideProject(host: String, cwd: String) {
+        let key = ProjectFilterEngine.projectKey(host: host, cwd: cwd)
+        unhideProject(key: key)
+    }
+
+    func unhideProject(key: String) {
+        let label = ProjectFilterEngine.displayLabel(forKey: key)
+        updateProjectFilter { filter in
+            filter.hiddenProjects.removeAll { $0 == key }
+        }
+        statusBanner = "已恢复显示「\(label)」"
+    }
+
+    func hideParentDirectory(host: String, parentDir: String) {
+        let key = ProjectFilterEngine.projectKey(host: host, cwd: parentDir)
+        let label = ProjectFilterEngine.displayLabel(forKey: key)
+        updateProjectFilter { filter in
+            if !filter.ignoredPrefixes.contains(key) {
+                filter.ignoredPrefixes.append(key)
+            }
+        }
+        statusBanner = "已隐藏「\(label)」下的全部目录（可在筛选菜单恢复）"
+    }
+
+    func removeIgnoredPrefix(key: String) {
+        let label = ProjectFilterEngine.displayLabel(forKey: key)
+        updateProjectFilter { filter in
+            filter.ignoredPrefixes.removeAll { $0 == key }
+        }
+        statusBanner = "已取消忽略目录「\(label)」"
+    }
+
+    func chooseIgnoredLocalPrefix() {
+        let panel = NSOpenPanel()
+        panel.title = "选择要忽略的本机目录"
+        panel.message = "选中后，该目录及其所有子文件夹都会从侧边栏隐藏（不会删除历史记录）"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            hideParentDirectory(host: "", parentDir: url.path)
+        }
+    }
+
+    func clearHiddenProjectRules() {
+        updateProjectFilter { filter in
+            filter.hiddenProjects = []
+            filter.ignoredPrefixes = []
+        }
+        statusBanner = "已恢复全部隐藏项目与忽略目录"
+    }
+
+    func resetProjectFiltersToDefault() {
+        updateProjectFilter { filter in
+            filter.hideTempAndScratch = true
+            filter.hideMissingDirectories = true
+            filter.onlyPinned = false
+            filter.hideSingleThreadProjects = false
+            filter.recentDaysLimit = 0
+            filter.hiddenProjects = []
+            filter.ignoredPrefixes = []
+        }
+        showAllProjectsOverride = false
+        statusBanner = "已恢复默认项目筛选"
+    }
+
     func effectiveAgySource(for tgt: AgentTarget) -> AgyDataSource {
         guard tgt.agent == .agy else { return .all }
         if tgt.isRemote {
@@ -789,6 +877,10 @@ final class AppModel {
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             let path = url.path
+            let key = ProjectFilterEngine.projectKey(host: "", cwd: path)
+            if preferences.projectFilter.hiddenProjects.contains(key) {
+                updateProjectFilter { $0.hiddenProjects.removeAll { $0 == key } }
+            }
             grantRoot(host: "", cwd: path)
             startNewChat(in: path)
         }
