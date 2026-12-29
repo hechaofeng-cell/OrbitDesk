@@ -71,6 +71,7 @@ struct TodosSidebarContent: View {
 
                 Divider().opacity(0.4)
 
+                ReminderSyncButton()
                 Button {
                     model.exportWorkspaceZipBackup()
                 } label: {

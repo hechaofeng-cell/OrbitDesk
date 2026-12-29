@@ -1,4 +1,5 @@
 import AppKit
+import EventKit
 import OrbitDeskCore
 import SwiftUI
 
@@ -49,6 +50,8 @@ struct OrbitDeskApp: App {
         WindowGroup("OrbitDesk", id: "main") {
             MainWorkspaceView()
                 .environment(model)
+                .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in model.reminders.schedule() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.reminders.schedule() }
                 .frame(minWidth: 960, minHeight: 620)
         }
         .windowStyle(.titleBar)
