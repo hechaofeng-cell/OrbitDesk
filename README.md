@@ -67,7 +67,11 @@ chmod +x scripts/build-app.sh
 
 Copyright © 2026 hechaofeng-cell
 
-OrbitDesk 采用 [MIT 许可证](LICENSE)。内置 Word 编辑器所用的开源组件及其许可见[第三方声明](THIRD_PARTY_NOTICES.txt)。
+本版自有代码采用 [Zlib 许可证](LICENSE)。允许商用和修改，禁止冒充原作者；修改过的源码须明确标注并保留许可声明。此前以 MIT 发布的版本继续适用原许可。
+
+[名称与图标使用说明](BRAND.md) · [验证官方构建来源](PROVENANCE.md)
+
+内置 Word 编辑器所用的开源组件及其许可见[第三方声明](THIRD_PARTY_NOTICES.txt)。
 
 ## 苹果提醒事项
 

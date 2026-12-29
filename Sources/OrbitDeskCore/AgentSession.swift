@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 hechaofeng-cell
+// SPDX-License-Identifier: Zlib
+
 import Foundation
 
 /// Abstract bidirectional JSON-line transport for testing and real `Process` stdio.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 hechaofeng-cell
+// SPDX-License-Identifier: Zlib
+
 import Foundation
 
 public struct CollabMessage: Identifiable, Codable, Hashable, Sendable {

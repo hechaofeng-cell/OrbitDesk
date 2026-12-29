@@ -7,6 +7,17 @@ MAC_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_NAME="OrbitDesk"
 BUNDLE_ID="com.orbitdesk.macagent"
 VERSION="2.0.0"
+IDENTITY="${ORBITDESK_SIGN_IDENTITY:-}"
+if [[ -n "$IDENTITY" ]]; then
+  [[ "$IDENTITY" == "Developer ID Application: "* ]] || { echo "Developer ID Application required" >&2; exit 1; }
+  security find-identity -v -p codesigning | grep -F "\"$IDENTITY\"" >/dev/null || { echo "Signing identity unavailable" >&2; exit 1; }
+fi
+REVISION=unknown
+if [[ -e "$MAC_ROOT/.git" ]]; then
+  REVISION="$(git -C "$MAC_ROOT" rev-parse --verify HEAD)"
+  if [[ -n "$(git -C "$MAC_ROOT" status --porcelain)" ]]; then REVISION="$REVISION-dirty"; fi
+fi
+BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 OUTPUT_DIR="${1:-$(mktemp -d /tmp/orbitdesk-mac-native.XXXXXXXX)}"
 APP_BUNDLE="$OUTPUT_DIR/$APP_NAME.app"
@@ -32,13 +43,21 @@ if [ -d "$RESOURCE_BUNDLE" ]; then
   cp -R "$RESOURCE_BUNDLE" "$APP_BUNDLE/Contents/Resources/"
 fi
 
-cp "$MAC_ROOT/assets/AppIcon.icns" "$MAC_ROOT/LICENSE" "$MAC_ROOT/THIRD_PARTY_NOTICES.txt" "$APP_BUNDLE/Contents/Resources/"
+cp "$MAC_ROOT/assets/AppIcon.icns" "$MAC_ROOT/LICENSE" "$MAC_ROOT/BRAND.md" "$MAC_ROOT/PROVENANCE.md" "$MAC_ROOT/THIRD_PARTY_NOTICES.txt" "$APP_BUNDLE/Contents/Resources/"
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>NSHumanReadableCopyright</key>
+  <string>Copyright © 2026 hechaofeng-cell</string>
+  <key>OrbitDeskSourceRevision</key>
+  <string>$REVISION</string>
+  <key>OrbitDeskBuiltAtUTC</key>
+  <string>$BUILT_AT</string>
+  <key>OrbitDeskUpstream</key>
+  <string>https://github.com/hechaofeng-cell/OrbitDesk</string>
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
@@ -81,9 +100,13 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "==> 4. Signing & verifying ad-hoc macOS signature..."
+echo "==> 4. Signing & verifying macOS signature..."
 xattr -cr "$APP_BUNDLE" 2>/dev/null || true
-codesign --force --deep --sign - "$APP_BUNDLE"
+if [[ -n "$IDENTITY" ]]; then
+  codesign --force --options runtime --timestamp --entitlements "$SCRIPT_DIR/OrbitDesk.entitlements" --sign "$IDENTITY" "$APP_BUNDLE"
+else
+  codesign --force --deep --sign - "$APP_BUNDLE"
+fi
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "==> Done! Native app ready at:"

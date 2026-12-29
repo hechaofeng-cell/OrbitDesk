@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 hechaofeng-cell
+// SPDX-License-Identifier: Zlib
+
 import AppKit
 import EventKit
 import OrbitDeskCore
@@ -58,6 +61,9 @@ struct OrbitDeskApp: App {
         .windowToolbarStyle(.unified(showsTitle: false))
         .defaultSize(width: 1320, height: 840)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("关于 OrbitDesk") { OrbitDeskAbout.show() }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("新建对话") {
                     model.activeMode = .agent
@@ -245,5 +251,29 @@ struct OrbitDeskApp: App {
             }
             .keyboardShortcut("q", modifiers: .command)
         }
+    }
+}
+
+@MainActor
+private enum OrbitDeskAbout {
+    static func show() {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let revision = info["OrbitDeskSourceRevision"] as? String ?? "unknown"
+        let date = info["OrbitDeskBuiltAtUTC"] as? String ?? "未记录"
+        let root = "https://github.com/hechaofeng-cell/OrbitDesk"
+        let credits = NSMutableAttributedString(string: "原作者  hechaofeng-cell\n源码版本  \(revision)\n构建时间  \(date)\n\n")
+        func link(_ title: String, _ url: URL?) {
+            guard let url else { return }
+            credits.append(NSAttributedString(string: title, attributes: [.link: url]))
+            credits.append(NSAttributedString(string: "    "))
+        }
+        link("官方仓库", URL(string: root))
+        link("验证构建来源", URL(string: root + "/blob/main/PROVENANCE.md"))
+        link("许可证", Bundle.main.url(forResource: "LICENSE", withExtension: nil) ?? URL(string: root + "/blob/main/LICENSE"))
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        credits.addAttributes([.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.labelColor,
+                               .paragraphStyle: paragraph], range: NSRange(location: 0, length: credits.length))
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: credits, .applicationName: "OrbitDesk"])
     }
 }
