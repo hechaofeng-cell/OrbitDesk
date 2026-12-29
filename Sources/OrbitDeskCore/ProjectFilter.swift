@@ -194,9 +194,11 @@ public enum ProjectFilterEngine {
             }
         }
 
-        // 2. Internal app scratch & git worktree paths
+        // 2. Internal app scratch & git worktree paths (current OrbitDesk & legacy DeskSill Agent)
         if path.contains("/Library/Application Support/OrbitDesk/chat/")
             || path.hasSuffix("/Library/Application Support/OrbitDesk/chat/Projects")
+            || path.contains("/Library/Application Support/DeskSill Agent/chat/")
+            || path.hasSuffix("/Library/Application Support/DeskSill Agent/chat/Projects")
             || path.contains("/.codex/worktrees/") {
             return true
         }
