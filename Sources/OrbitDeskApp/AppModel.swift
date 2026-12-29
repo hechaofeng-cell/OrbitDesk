@@ -135,18 +135,19 @@ final class TargetWorkspace: Identifiable {
             return
         }
         let uniqueCwds = Array(Set(threads.map(\.cwd)))
-        Task.detached(priority: .utility) { [weak self] in
-            let fm = FileManager.default
-            var next: [String: Bool] = [:]
-            next.reserveCapacity(uniqueCwds.count)
-            for cwd in uniqueCwds {
-                var isDir: ObjCBool = false
-                next[cwd] = !cwd.isEmpty && fm.fileExists(atPath: cwd, isDirectory: &isDir) && isDir.boolValue
-            }
-            await MainActor.run {
-                guard let self, self.directoryExistsCache != next else { return }
-                self.directoryExistsCache = next
-            }
+        Task { @MainActor [weak self] in
+            let next = await Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                var next: [String: Bool] = [:]
+                next.reserveCapacity(uniqueCwds.count)
+                for cwd in uniqueCwds {
+                    var isDir: ObjCBool = false
+                    next[cwd] = !cwd.isEmpty && fm.fileExists(atPath: cwd, isDirectory: &isDir) && isDir.boolValue
+                }
+                return next
+            }.value
+            guard let self, self.directoryExistsCache != next else { return }
+            self.directoryExistsCache = next
         }
     }
 
@@ -321,29 +322,29 @@ final class AppModel {
 
     func reloadWorkbenchData() {
         let dir = preferences.workspaceDirectory
-        Task.detached(priority: .userInitiated) { [weak self] in
+        Task { @MainActor [weak self] in
             do {
-                let loadedNotes = try WorkbenchStorage.loadAllNotes(workspacePath: dir)
-                let loadedTodos = try WorkbenchStorage.loadTodos(workspacePath: dir)
-                await MainActor.run {
-                    guard let self else { return }
-                    guard self.preferences.workspaceDirectory == dir else { return }
-                    self.notes = loadedNotes
-                    if let sel = self.selectedNotePath, !loadedNotes.contains(where: { $0.relativePath == sel }) {
-                        self.selectedNotePath = loadedNotes.first?.relativePath
-                    } else if self.selectedNotePath == nil {
-                        self.selectedNotePath = loadedNotes.first?.relativePath
-                    }
-                    self.todos = loadedTodos
-                    self.reminders.attach(self)
-                    if let sel = self.selectedTodoId, !loadedTodos.contains(where: { $0.id == sel }) {
-                        self.selectedTodoId = loadedTodos.first?.id
-                    }
+                let (loadedNotes, loadedTodos) = try await Task.detached(priority: .userInitiated) {
+                    let notes = try WorkbenchStorage.loadAllNotes(workspacePath: dir)
+                    let todos = try WorkbenchStorage.loadTodos(workspacePath: dir)
+                    return (notes, todos)
+                }.value
+                guard let self else { return }
+                guard self.preferences.workspaceDirectory == dir else { return }
+                self.notes = loadedNotes
+                if let sel = self.selectedNotePath, !loadedNotes.contains(where: { $0.relativePath == sel }) {
+                    self.selectedNotePath = loadedNotes.first?.relativePath
+                } else if self.selectedNotePath == nil {
+                    self.selectedNotePath = loadedNotes.first?.relativePath
+                }
+                self.todos = loadedTodos
+                self.reminders.attach(self)
+                if let sel = self.selectedTodoId, !loadedTodos.contains(where: { $0.id == sel }) {
+                    self.selectedTodoId = loadedTodos.first?.id
                 }
             } catch {
-                await MainActor.run {
-                    self?.globalError = "读取本地数据目录失败：\(error.localizedDescription)"
-                }
+                guard self?.preferences.workspaceDirectory == dir else { return }
+                self?.globalError = "读取本地数据目录失败：\(error.localizedDescription)"
             }
         }
     }
