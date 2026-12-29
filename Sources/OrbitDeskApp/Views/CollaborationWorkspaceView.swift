@@ -173,6 +173,8 @@ struct CollaborationRoomView: View {
     @State private var editorHeight: CGFloat = 54
     @State private var isFocused: Bool = false
     @State private var isDropTargeted: Bool = false
+    @State private var activeTurnId: UUID?
+    @State private var highlightedTurnId: UUID?
 
     private var participants: [AgentProfile] {
         model.roomParticipants(for: room)
@@ -267,51 +269,83 @@ struct CollaborationRoomView: View {
                 Divider().opacity(0.45)
             }
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if room.messages.isEmpty {
-                            emptyState
-                                .frame(maxWidth: .infinity)
-                                .padding(.top, 56)
-                        } else {
-                            ForEach(room.messages) { msg in
-                                CollabMessageRow(
-                                    message: msg,
-                                    room: room,
-                                    participants: participants,
-                                    isRoomBusy: isBusy,
-                                    onOpenFile: { path in model.openFileInInspector(path) },
-                                    onHandoff: { target in
-                                        model.handoffCollabMessage(msg, to: target, in: room.id)
-                                    },
-                                    onReusePrompt: { text in
-                                        model.collabDrafts[room.id] = text
+            let collabTurns = ConversationOutlineBuilder.turns(from: room.messages)
+
+            GeometryReader { geo in
+                ScrollViewReader { proxy in
+                    ZStack(alignment: .topLeading) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                if room.messages.isEmpty {
+                                    emptyState
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.top, 56)
+                                } else {
+                                    ForEach(room.messages) { msg in
+                                        CollabMessageRow(
+                                            message: msg,
+                                            room: room,
+                                            participants: participants,
+                                            isRoomBusy: isBusy,
+                                            isHighlighted: highlightedTurnId == msg.id,
+                                            onOpenFile: { path in model.openFileInInspector(path) },
+                                            onHandoff: { target in
+                                                model.handoffCollabMessage(msg, to: target, in: room.id)
+                                            },
+                                            onReusePrompt: { text in
+                                                model.collabDrafts[room.id] = text
+                                            }
+                                        )
+                                        .id("turn-\(msg.id.uuidString)")
                                     }
-                                )
+                                }
+
+                                Color.clear
+                                    .frame(height: 1)
+                                    .id("collab-bottom")
+                            }
+                            .frame(maxWidth: 780, alignment: .leading)
+                            .padding(.leading, collabTurns.count >= 2 ? 38 : 28)
+                            .padding(.trailing, 26)
+                            .padding(.top, 16)
+                            .padding(.bottom, 16)
+                            .frame(maxWidth: .infinity)
+                        }
+                        .onChange(of: room.messages.count) { _, _ in
+                            activeTurnId = ConversationOutlineBuilder.turns(from: room.messages).last?.id
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                proxy.scrollTo("collab-bottom", anchor: .bottom)
                             }
                         }
+                        .onChange(of: room.messages.last?.text.count) { _, _ in
+                            proxy.scrollTo("collab-bottom", anchor: .bottom)
+                        }
+                        .onChange(of: room.id) { _, _ in
+                            activeTurnId = ConversationOutlineBuilder.turns(from: room.messages).last?.id
+                            highlightedTurnId = nil
+                            proxy.scrollTo("collab-bottom", anchor: .bottom)
+                        }
 
-                        Color.clear
-                            .frame(height: 1)
-                            .id("collab-bottom")
+                        if collabTurns.count >= 2 {
+                            TurnTimelineRailView(
+                                turns: collabTurns,
+                                activeTurnId: activeTurnId,
+                                viewportSize: geo.size,
+                                onSelectTurn: { turn in
+                                    activeTurnId = turn.id
+                                    highlightedTurnId = turn.id
+                                    withAnimation(.easeInOut(duration: 0.24)) {
+                                        proxy.scrollTo(turn.anchorId, anchor: .top)
+                                    }
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.35) {
+                                        if highlightedTurnId == turn.id {
+                                            highlightedTurnId = nil
+                                        }
+                                    }
+                                }
+                            )
+                        }
                     }
-                    .frame(maxWidth: 780, alignment: .leading)
-                    .padding(.horizontal, 28)
-                    .padding(.top, 16)
-                    .padding(.bottom, 16)
-                    .frame(maxWidth: .infinity)
-                }
-                .onChange(of: room.messages.count) { _, _ in
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        proxy.scrollTo("collab-bottom", anchor: .bottom)
-                    }
-                }
-                .onChange(of: room.messages.last?.text.count) { _, _ in
-                    proxy.scrollTo("collab-bottom", anchor: .bottom)
-                }
-                .onChange(of: room.id) { _, _ in
-                    proxy.scrollTo("collab-bottom", anchor: .bottom)
                 }
             }
 
@@ -758,6 +792,7 @@ private struct CollabMessageRow: View {
     let room: CollabRoom
     let participants: [AgentProfile]
     let isRoomBusy: Bool
+    var isHighlighted: Bool = false
     let onOpenFile: (String) -> Void
     let onHandoff: (AgentProfile) -> Void
     var onReusePrompt: ((String) -> Void)? = nil
@@ -799,8 +834,9 @@ private struct CollabMessageRow: View {
                         SelectableBubbleText(text: message.text)
                             .padding(.horizontal, 15)
                             .padding(.vertical, 10)
-                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.accentColor.opacity(0.11)))
-                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.accentColor.opacity(0.16), lineWidth: 0.75))
+                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.accentColor.opacity(isHighlighted ? 0.22 : 0.11)))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.accentColor.opacity(isHighlighted ? 0.65 : 0.16), lineWidth: isHighlighted ? 1.4 : 0.75))
+                            .animation(.easeOut(duration: 0.25), value: isHighlighted)
 
                         HStack(spacing: 10) {
                             Button {

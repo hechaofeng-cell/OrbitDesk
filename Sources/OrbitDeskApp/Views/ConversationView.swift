@@ -8,107 +8,162 @@ struct ConversationView: View {
     var chat: ChatState
 
     @State private var isDropTargeted = false
+    @State private var activeTurnId: UUID?
+    @State private var highlightedTurnId: UUID?
+    @State private var suppressAppearTracking = false
 
     var body: some View {
+        let turns = ConversationOutlineBuilder.turns(from: chat.messages)
+
         VStack(spacing: 0) {
             GeometryReader { geo in
                 ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            if chat.threadId == nil && chat.messages.isEmpty && !chat.isBusy && chat.error.isEmpty {
-                                AgentWelcomeCanvas(workspace: workspace, chat: chat)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(minHeight: max(geo.size.height - 36, 320), alignment: .center)
-                            } else {
-                                if chat.messages.count > chat.messageLimit {
-                                    Button {
-                                        chat.messageLimit += 100
-                                    } label: {
-                                        Label("显示更早的消息（还有 \(chat.messages.count - chat.messageLimit) 条）", systemImage: "arrow.up.circle")
-                                            .font(.system(size: 12, weight: .medium))
+                    ZStack(alignment: .topLeading) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 0) {
+                                if chat.threadId == nil && chat.messages.isEmpty && !chat.isBusy && chat.error.isEmpty {
+                                    AgentWelcomeCanvas(workspace: workspace, chat: chat)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(minHeight: max(geo.size.height - 36, 320), alignment: .center)
+                                } else {
+                                    if chat.messages.count > chat.messageLimit {
+                                        Button {
+                                            chat.messageLimit += 100
+                                        } label: {
+                                            Label("显示更早的消息（还有 \(chat.messages.count - chat.messageLimit) 条）", systemImage: "arrow.up.circle")
+                                                .font(.system(size: 12, weight: .medium))
+                                                .foregroundStyle(Color.accentColor)
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 6)
+                                                .background(Color.accentColor.opacity(0.08), in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.bottom, 16)
+                                    }
+
+                                    let visibleMessages = Array(chat.messages.suffix(chat.messageLimit))
+                                    let canFork = !model.isCurrentTargetOffline
+                                        && chat.threadId != nil
+                                        && !chat.isBusy
+                                        && model.target.agent == .codex
+                                        && !workspace.showArchived
+
+                                    TranscriptListView(
+                                        messages: visibleMessages,
+                                        onOpenFile: { path in model.openFileInInspector(path) },
+                                        onForkTurn: canFork ? { turnId in
+                                            guard let tid = chat.threadId else { return }
+                                            let summary = ThreadSummary(id: tid, title: chat.title, cwd: chat.cwd, updatedMs: 0, model: chat.model)
+                                            model.openThread(summary, fork: true, turn: turnId)
+                                        } : nil,
+                                        onReusePrompt: { text in
+                                            chat.draft = text
+                                        },
+                                        highlightedTurnId: highlightedTurnId,
+                                        onUserTurnAppear: { turnId in
+                                            if !suppressAppearTracking {
+                                                activeTurnId = turnId
+                                            }
+                                        }
+                                    )
+                                }
+
+                                if !chat.status.isEmpty {
+                                    HStack(spacing: 8) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                        Text("\(chat.status)…")
+                                            .font(.system(size: 12.5, weight: .medium))
                                             .foregroundStyle(Color.accentColor)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 6)
-                                            .background(Color.accentColor.opacity(0.08), in: Capsule())
                                     }
-                                    .buttonStyle(.plain)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.bottom, 16)
+                                    .padding(.vertical, 12)
+                                    .id("status-anchor")
                                 }
 
-                                let visibleMessages = Array(chat.messages.suffix(chat.messageLimit))
-                                let canFork = !model.isCurrentTargetOffline
-                                    && chat.threadId != nil
-                                    && !chat.isBusy
-                                    && model.target.agent == .codex
-                                    && !workspace.showArchived
-
-                                TranscriptListView(
-                                    messages: visibleMessages,
-                                    onOpenFile: { path in model.openFileInInspector(path) },
-                                    onForkTurn: canFork ? { turnId in
-                                        guard let tid = chat.threadId else { return }
-                                        let summary = ThreadSummary(id: tid, title: chat.title, cwd: chat.cwd, updatedMs: 0, model: chat.model)
-                                        model.openThread(summary, fork: true, turn: turnId)
-                                    } : nil,
-                                    onReusePrompt: { text in
-                                        chat.draft = text
+                                if !chat.error.isEmpty {
+                                    HStack(alignment: .top, spacing: 10) {
+                                        Image(systemName: "exclamationmark.circle.fill")
+                                            .foregroundStyle(MacTheme.dangerRed)
+                                            .padding(.top, 1)
+                                        Text(chat.error)
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(MacTheme.textPrimary)
+                                            .textSelection(.enabled)
+                                        Spacer(minLength: 8)
                                     }
-                                )
-                            }
-
-                            if !chat.status.isEmpty {
-                                HStack(spacing: 8) {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                    Text("\(chat.status)…")
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(Color.accentColor)
+                                    .padding(12)
+                                    .background(MacTheme.dangerRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(MacTheme.dangerRed.opacity(0.22), lineWidth: 0.75)
+                                    )
+                                    .padding(.vertical, 10)
                                 }
-                                .padding(.vertical, 12)
-                                .id("status-anchor")
-                            }
 
-                            if !chat.error.isEmpty {
-                                HStack(alignment: .top, spacing: 10) {
-                                    Image(systemName: "exclamationmark.circle.fill")
-                                        .foregroundStyle(MacTheme.dangerRed)
-                                        .padding(.top, 1)
-                                    Text(chat.error)
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(MacTheme.textPrimary)
-                                        .textSelection(.enabled)
-                                    Spacer(minLength: 8)
-                                }
-                                .padding(12)
-                                .background(MacTheme.dangerRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .stroke(MacTheme.dangerRed.opacity(0.22), lineWidth: 0.75)
-                                )
-                                .padding(.vertical, 10)
+                                Color.clear
+                                    .frame(height: 1)
+                                    .id("bottom-anchor")
                             }
-
-                            Color.clear
-                                .frame(height: 1)
-                                .id("bottom-anchor")
+                            .frame(maxWidth: 740, alignment: .leading)
+                            .padding(.leading, turns.count >= 2 ? 38 : 28)
+                            .padding(.trailing, 26)
+                            .padding(.top, 18)
+                            .padding(.bottom, 16)
+                            .frame(maxWidth: .infinity)
                         }
-                        .frame(maxWidth: 740, alignment: .leading)
-                        .padding(.horizontal, 28)
-                        .padding(.top, 18)
-                        .padding(.bottom, 16)
-                        .frame(maxWidth: .infinity)
-                    }
-                    .onChange(of: chat.messages.count) { _, _ in
-                        withAnimation(.easeOut(duration: 0.15)) {
+                        .onChange(of: chat.messages.count) { _, _ in
+                            activeTurnId = ConversationOutlineBuilder.turns(from: chat.messages).last?.id
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                            }
+                        }
+                        .onChange(of: chat.messages.last?.text.count) { _, _ in
                             proxy.scrollTo("bottom-anchor", anchor: .bottom)
                         }
-                    }
-                    .onChange(of: chat.messages.last?.text.count) { _, _ in
-                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                    }
-                    .onChange(of: chat.id) { _, _ in
-                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                        .onChange(of: chat.id) { _, _ in
+                            activeTurnId = ConversationOutlineBuilder.turns(from: chat.messages).last?.id
+                            highlightedTurnId = nil
+                            proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                        }
+
+                        if turns.count >= 2 {
+                            TurnTimelineRailView(
+                                turns: turns,
+                                activeTurnId: activeTurnId,
+                                viewportSize: geo.size,
+                                onSelectTurn: { turn in
+                                    let needed = chat.messages.count - turn.messageIndex
+                                    let needsExpand = needed > chat.messageLimit
+                                    if needsExpand {
+                                        chat.messageLimit = needed + 20
+                                    }
+                                    activeTurnId = turn.id
+                                    highlightedTurnId = turn.id
+                                    suppressAppearTracking = true
+
+                                    if needsExpand {
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                            withAnimation(.easeInOut(duration: 0.24)) {
+                                                proxy.scrollTo(turn.anchorId, anchor: .top)
+                                            }
+                                        }
+                                    } else {
+                                        withAnimation(.easeInOut(duration: 0.24)) {
+                                            proxy.scrollTo(turn.anchorId, anchor: .top)
+                                        }
+                                    }
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                                        suppressAppearTracking = false
+                                    }
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.35) {
+                                        if highlightedTurnId == turn.id {
+                                            highlightedTurnId = nil
+                                        }
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
             }

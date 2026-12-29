@@ -42,6 +42,8 @@ struct TranscriptListView: View {
     let onOpenFile: (String) -> Void
     let onForkTurn: ((String) -> Void)?
     var onReusePrompt: ((String) -> Void)? = nil
+    var highlightedTurnId: UUID? = nil
+    var onUserTurnAppear: ((UUID) -> Void)? = nil
 
     var body: some View {
         let rows = TranscriptRow.group(messages)
@@ -53,7 +55,16 @@ struct TranscriptListView: View {
                 case .message(let msg):
                     switch msg.role {
                     case .user:
-                        UserBubbleView(text: msg.text, attachments: msg.attachments, onReusePrompt: onReusePrompt)
+                        UserBubbleView(
+                            text: msg.text,
+                            attachments: msg.attachments,
+                            isHighlighted: highlightedTurnId == msg.id,
+                            onReusePrompt: onReusePrompt
+                        )
+                        .id("turn-\(msg.id.uuidString)")
+                        .onAppear {
+                            onUserTurnAppear?(msg.id)
+                        }
                     case .assistant:
                         AssistantTurnView(
                             text: msg.text,
@@ -163,6 +174,7 @@ struct SelectableBubbleText: NSViewRepresentable {
 private struct UserBubbleView: View {
     let text: String
     var attachments: [AttachmentSummary] = []
+    var isHighlighted: Bool = false
     var onReusePrompt: ((String) -> Void)? = nil
 
     @State private var hovered = false
@@ -182,12 +194,13 @@ private struct UserBubbleView: View {
                         .padding(.vertical, 10)
                         .background(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(Color.accentColor.opacity(0.11))
+                                .fill(Color.accentColor.opacity(isHighlighted ? 0.22 : 0.11))
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(Color.accentColor.opacity(0.16), lineWidth: 0.75)
+                                .stroke(Color.accentColor.opacity(isHighlighted ? 0.65 : 0.16), lineWidth: isHighlighted ? 1.4 : 0.75)
                         )
+                        .animation(.easeOut(duration: 0.25), value: isHighlighted)
 
                     HStack(spacing: 10) {
                         Button {
