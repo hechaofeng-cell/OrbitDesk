@@ -6,6 +6,31 @@ OrbitDesk 是一款由 **[hechaofeng-cell](https://github.com/hechaofeng-cell)**
 
 在同一个窗口中连接本机和 SSH 远端项目，让多个智能体协作处理任务，随时查看代码、批注文档或记录笔记。
 
+## 界面预览
+
+> 以下界面均基于虚构示例项目渲染，不含任何个人消息记录。
+
+### 对话工作区与项目文档检查器
+
+![OrbitDesk 对话工作区与文档检查器](assets/screenshot-chat.png)
+
+### 多智能体协作室（`@点名` 接力 / 并行讨论）
+
+![OrbitDesk 多智能体协作室](assets/screenshot-collab.png)
+
+### 知识笔记与待办工作台
+
+<table>
+  <tr>
+    <td><img src="assets/screenshot-notes.png" alt="OrbitDesk Markdown 知识笔记" /></td>
+    <td><img src="assets/screenshot-todos.png" alt="OrbitDesk 本地待办清单" /></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>原生 Markdown 分栏笔记、双向链接与目录大纲</sub></td>
+    <td align="center"><sub>本地待办清单、子任务进度与 Apple 提醒事项同步</sub></td>
+  </tr>
+</table>
+
 ## 核心特性
 
 - **纯原生 macOS 体验**
