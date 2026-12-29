@@ -156,7 +156,7 @@ struct ProjectFilterTests {
         #expect(decoded.projectFilter.hideMissingDirectories == true)
         #expect(decoded.projectFilter.pinnedProjects.isEmpty)
         #expect(decoded.projectFilter.hiddenProjects.isEmpty)
-        #expect(decoded.autoConnectSSHOnLaunch == true)
+        #expect(decoded.autoConnectSSHOnLaunch == false)
         #expect(decoded.savedSSHHosts.isEmpty)
         #expect(decoded.hasMigratedSSHAutoConnect == false)
 

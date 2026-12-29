@@ -31,9 +31,10 @@ public final class ProcessAgentTransport: AgentTransport, @unchecked Sendable {
         private let lock = NSLock()
         private var buffer = Data()
 
-        func appendAndExtract(_ chunk: Data) -> [String] {
+        func appendAndExtract(_ chunk: Data) -> [String]? {
             lock.lock()
             defer { lock.unlock() }
+            guard buffer.count + chunk.count <= 64 * 1024 * 1024 else { return nil }
             buffer.append(chunk)
             var lines: [String] = []
             while let nl = buffer.firstIndex(of: 0x0A) {
@@ -84,7 +85,13 @@ public final class ProcessAgentTransport: AgentTransport, @unchecked Sendable {
                 handle.readabilityHandler = nil
                 return
             }
-            for line in accumulator.appendAndExtract(chunk) {
+            guard let lines = accumulator.appendAndExtract(chunk) else {
+                handle.readabilityHandler = nil
+                onStderrText("单条 RPC 数据超过 64 MB，已停止。")
+                onClose()
+                return
+            }
+            for line in lines {
                 onStdoutLine(line)
             }
         }
@@ -106,7 +113,10 @@ public final class ProcessAgentTransport: AgentTransport, @unchecked Sendable {
             onClose()
         }
 
-        try proc.run()
+        try lock.withLock {
+            guard !closed else { throw CancellationError() }
+            try proc.run()
+        }
     }
 
     public func writeLine(_ line: String) {
@@ -119,6 +129,14 @@ public final class ProcessAgentTransport: AgentTransport, @unchecked Sendable {
             try pipe.fileHandleForWriting.write(contentsOf: data)
         } catch {
             // Broken pipe will trigger termination
+        }
+    }
+
+    public func waitForExit() async {
+        let child = lock.withLock { process }
+        for _ in 0..<65 {
+            guard child?.isRunning == true else { return }
+            try? await Task.sleep(for: .milliseconds(50))
         }
     }
 
@@ -661,6 +679,11 @@ public final class AgentSession: @unchecked Sendable {
         queue.async {
             self.closeOnQueue(reason: reason)
         }
+    }
+
+    public func shutdown() async {
+        close(reason: "已取消")
+        await (transport as? ProcessAgentTransport)?.waitForExit()
     }
 
     /// Lists available Antigravity models via `agy models` (local or over SSH) without creating an empty ACP session.

@@ -89,6 +89,8 @@ public struct ThreadSummary: Identifiable, Hashable, Codable, Sendable {
     public var parent: String?
     public var model: String?
     public var sourceDataDir: AgyDataDir?
+    public var projectName: String?
+    public var projectRoot: String?
 
     public init(
         id: String,
@@ -97,7 +99,9 @@ public struct ThreadSummary: Identifiable, Hashable, Codable, Sendable {
         updatedMs: Double,
         parent: String? = nil,
         model: String? = nil,
-        sourceDataDir: AgyDataDir? = nil
+        sourceDataDir: AgyDataDir? = nil,
+        projectName: String? = nil,
+        projectRoot: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -106,9 +110,12 @@ public struct ThreadSummary: Identifiable, Hashable, Codable, Sendable {
         self.parent = parent
         self.model = model
         self.sourceDataDir = sourceDataDir
+        self.projectName = projectName
+        self.projectRoot = projectRoot
     }
 
     public var folderName: String {
+        if let projectName, !projectName.isEmpty { return projectName }
         let trimmed = cwd.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if trimmed.isEmpty { return cwd.isEmpty ? "未指定项目" : "/" }
         return (cwd as NSString).lastPathComponent

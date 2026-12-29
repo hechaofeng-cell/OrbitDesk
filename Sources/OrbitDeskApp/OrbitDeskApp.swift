@@ -9,21 +9,21 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        AppModel.shared.applyAppearance()
         Task { @MainActor in
-            AppModel.shared.applyAppearance()
             AppModel.shared.bootstrap()
         }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let canQuit = MainActor.assumeIsolated {
-            let ok = AppModel.shared.confirmDiscardBeforeQuit()
-            if ok {
-                AppModel.shared.shutdownAll()
+        MainActor.assumeIsolated {
+            guard AppModel.shared.confirmDiscardBeforeQuit() else { return .terminateCancel }
+            Task { @MainActor in
+                await AppModel.shared.shutdownAll()
+                NSApp.reply(toApplicationShouldTerminate: true)
             }
-            return ok
+            return .terminateLater
         }
-        return canQuit ? .terminateNow : .terminateCancel
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -32,27 +32,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // Retain the scene action, not the window or its view hierarchy.
+    var mainWindowAction: OpenWindowAction?
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            for window in sender.windows where window.canBecomeMain {
-                window.makeKeyAndOrderFront(nil)
-                break
-            }
-        }
-        sender.activate(ignoringOtherApps: true)
-        return true
+        guard let mainWindowAction else { return true }
+        showWorkspace(mainWindowAction)
+        return false
     }
+}
+
+private let workspaceID = "main"
+
+@MainActor
+private func showWorkspace(_ openWindow: OpenWindowAction) {
+    openWindow(id: workspaceID)
+    NSApp.activate(ignoringOtherApps: true)
 }
 
 @main
 struct OrbitDeskApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel.shared
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        WindowGroup("OrbitDesk", id: "main") {
+        Window("OrbitDesk", id: workspaceID) {
             MainWorkspaceView()
                 .environment(model)
+                .onAppear { delegate.mainWindowAction = openWindow }
                 .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in model.reminders.schedule() }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.reminders.schedule() }
                 .frame(minWidth: 960, minHeight: 620)
@@ -101,7 +109,7 @@ struct OrbitDeskApp: App {
                 .keyboardShortcut("s", modifiers: .command)
                 .disabled(!model.activeInspectorChat.inspectorOpen && model.activeMode != .notes)
 
-                Button("导出工作区 ZIP 备份…") {
+                Button("导出笔记、图片和待办 ZIP 备份…") {
                     model.exportWorkspaceZipBackup()
                 }
                 .keyboardShortcut("b", modifiers: [.command, .shift])
@@ -116,6 +124,8 @@ struct OrbitDeskApp: App {
             }
 
             CommandMenu("工作区") {
+                Button("显示主窗口") { showWorkspace(openWindow) }
+                Divider()
                 Button("全局命令面板…") {
                     withAnimation(.snappy(duration: 0.16)) {
                         model.showCommandPalette.toggle()
@@ -193,41 +203,36 @@ struct OrbitDeskApp: App {
         }
 
         MenuBarExtra("OrbitDesk", systemImage: "sparkles") {
-            Button("打开 OrbitDesk") {
-                NSApp.activate(ignoringOtherApps: true)
-                if let win = NSApp.windows.first(where: { $0.canBecomeMain }) {
-                    win.makeKeyAndOrderFront(nil)
-                }
-            }
+            Button("打开 OrbitDesk") { showWorkspace(openWindow) }
 
             Button("新建对话") {
-                NSApp.activate(ignoringOtherApps: true)
+                showWorkspace(openWindow)
                 model.activeMode = .agent
                 model.startNewChat()
             }
 
             Button("新建多智能体协作室") {
-                NSApp.activate(ignoringOtherApps: true)
+                showWorkspace(openWindow)
                 _ = model.createCollabRoom()
             }
 
             Button("新建知识笔记") {
-                NSApp.activate(ignoringOtherApps: true)
+                showWorkspace(openWindow)
                 _ = model.createNewNote()
             }
 
-            Button("查看待办清单（未完成 \(model.todos.filter { !$0.completed }.count)）") {
-                NSApp.activate(ignoringOtherApps: true)
+            Button(!model.workbenchReady ? "查看待办清单" : "查看待办清单（未完成 \(model.todos.filter { !$0.completed }.count)）") {
+                showWorkspace(openWindow)
                 model.activeMode = .todos
             }
 
-            Button("导出工作区 ZIP 备份…") {
-                NSApp.activate(ignoringOtherApps: true)
+            Button("导出笔记、图片和待办 ZIP 备份…") {
+                showWorkspace(openWindow)
                 model.exportWorkspaceZipBackup()
             }
 
             Button("管理远程 SSH…") {
-                NSApp.activate(ignoringOtherApps: true)
+                showWorkspace(openWindow)
                 model.refreshConfiguredHosts()
                 model.showRemoteSheet = true
             }

@@ -2,8 +2,11 @@ import AppKit
 import OrbitDeskCore
 import Foundation
 import Observation
+import os
 import QuickLookUI
 import UniformTypeIdentifiers
+
+private let appUILog = Logger(subsystem: "com.orbitdesk.macagent", category: "ui")
 
 enum WorkspaceMode: String, CaseIterable, Identifiable {
     case agent = "对话"
@@ -48,10 +51,22 @@ final class ChatState: Identifiable {
     var title: String
     var draft: String = ""
     var pendingAttachments: [PromptAttachment] = []
-    var messages: [ChatMessage] = []
+    var messages: [ChatMessage] = [] {
+        didSet { cachedTurns = nil }
+    }
+    @ObservationIgnored private var cachedTurns: [ConversationTurnPreview]?
+    var turns: [ConversationTurnPreview] {
+        // Register the dependency on cache hits, too.
+        let snapshot = messages
+        if let cachedTurns { return cachedTurns }
+        let result = ConversationOutlineBuilder.turns(from: snapshot)
+        cachedTurns = result
+        return result
+    }
     var status: String = ""
     var activeRunKey: String?
     var isLoading: Bool = false
+    var hasLoadedHistory: Bool = false
     var error: String = ""
     var permissionMode: PermissionMode = .askApproval
     var model: String?
@@ -99,7 +114,9 @@ final class TargetWorkspace: Identifiable {
     let target: AgentTarget
     nonisolated var id: String { target.id }
 
-    var threads: [ThreadSummary] = []
+    var threads: [ThreadSummary] = [] {
+        didSet { cachedProjects = nil }
+    }
     var cursor: String?
     var showArchived: Bool = false
     var filterText: String = ""
@@ -109,7 +126,31 @@ final class TargetWorkspace: Identifiable {
     var lastSyncedAt: Date?
     var expandedProjects: Set<String> = []
     var models: [ModelOption] = []
-    var directoryExistsCache: [String: Bool] = [:]
+    var directoryExistsCache: [String: Bool] = [:] {
+        didSet { cachedProjects = nil }
+    }
+
+    @ObservationIgnored private var cachedProjects: (
+        filter: ProjectFilterPreferences, query: String, showAll: Bool, minute: Int,
+        result: ProjectFilterResult
+    )?
+
+    func projects(filter: ProjectFilterPreferences, showAll: Bool) -> ProjectFilterResult {
+        let items = threads
+        let exists = directoryExistsCache
+        let query = filterText
+        let minute = filter.recentDaysLimit > 0 ? Int(Date().timeIntervalSince1970 / 60) : 0
+        if let cachedProjects, cachedProjects.filter == filter, cachedProjects.showAll == showAll,
+           cachedProjects.query == query, cachedProjects.minute == minute {
+            return cachedProjects.result
+        }
+        let result = ProjectFilterEngine.filterAndGroup(
+            threads: items, target: target, filterText: query, preferences: filter,
+            directoryExistsCache: exists, showAllOverride: showAll
+        )
+        cachedProjects = (filter, query, showAll, minute, result)
+        return result
+    }
 
     var chats: [String: ChatState] = [:]
     var currentChatId: String
@@ -141,6 +182,9 @@ final class TargetWorkspace: Identifiable {
                 var next: [String: Bool] = [:]
                 next.reserveCapacity(uniqueCwds.count)
                 for cwd in uniqueCwds {
+                    // Never probe arbitrary historical paths while building the sidebar.
+                    guard cwd.hasPrefix(NSHomeDirectory() + "/Library/Application Support/OrbitDesk/"),
+                          !cwd.split(separator: "/").contains("..") else { continue }
                     var isDir: ObjCBool = false
                     next[cwd] = !cwd.isEmpty && fm.fileExists(atPath: cwd, isDirectory: &isDir) && isDir.boolValue
                 }
@@ -153,6 +197,7 @@ final class TargetWorkspace: Identifiable {
 
     var missingDirectoryCount: Int {
         guard !target.isRemote else { return 0 }
+        guard directoryExistsCache.values.contains(false) else { return 0 }
         let uniqueCwds = Set(threads.map(\.cwd))
         return uniqueCwds.filter { cwd in
             !(directoryExistsCache[cwd] ?? true)
@@ -188,8 +233,34 @@ final class AppModel {
     var showSidebar: Bool = true
     var showCommandPalette: Bool = false
     var showProjectFilterPopover: Bool = false
-    var showAllProjectsOverride: Bool = false
-    var activeMode: WorkspaceMode = .agent
+    var showAllProjectsOverride: Bool = false {
+        didSet {
+            guard oldValue != showAllProjectsOverride else { return }
+            for (tgt, ws) in workspaces where !tgt.isRemote {
+                listSequence[tgt] = UUID().uuidString
+                ws.threads = []
+                ws.cursor = nil
+                ws.lastSyncedAt = nil
+                if tgt.agent == target.agent {
+                    Task { await loadThreads(for: tgt, force: true) }
+                }
+            }
+        }
+    }
+    var activeMode: WorkspaceMode = .agent {
+        didSet {
+            if (activeMode == .notes || activeMode == .todos), !workbenchReady, !loadingWorkbench {
+                reloadWorkbenchData()
+            }
+        }
+    }
+    var unsavedNotePath: String?
+    private(set) var workbenchReady = false
+    private(set) var loadingWorkbench = false
+    private var createAfterLoad: (String, String)?
+    private var sends: [String: Task<Void, Never>] = [:]
+    private var activeReadTasks: [AgentTarget: (chatId: String, runKey: String, task: Task<Void, Never>)] = [:]
+    var roomRuns: [UUID: UUID] = [:]
     var saveTriggerCount: Int = 0
 
     // Lightweight Native Notes & Todos state (backed by ~/Documents/OrbitDesk)
@@ -209,6 +280,7 @@ final class AppModel {
     // Pluggable Agent Profiles & Multi-Agent Collaboration Rooms
     var agentProfiles: [AgentProfile] = []
     var collabRooms: [CollabRoom] = []
+    var collabRoomsLoaded: Bool = false
     var selectedCollabRoomId: UUID?
     var collabDrafts: [UUID: String] = [:]
     var collabPendingAttachments: [UUID: [PromptAttachment]] = [:]
@@ -225,10 +297,12 @@ final class AppModel {
     private var sessionHosts: [String: String] = [:]
     private var listSequence: [AgentTarget: String] = [:]
     private var inFlightListTasks: [String: Task<Void, Never>] = [:]
+    private var listOwners: [String: String] = [:]
     private var modelLoadInFlight = Set<AgentTarget>()
 
     let threadCache = ThreadCacheStore()
     let agentPool = PersistentAgentPool()
+    private let historyPool = PersistentAgentPool()
     private(set) var remoteManager: RemoteManager!
 
     private init() {
@@ -237,6 +311,7 @@ final class AppModel {
         self.configuredHosts = SSHConfig.configuredHosts()
         self.grantedRoots.insert(rootKey(host: "", cwd: defaultLocalProject))
         self.agentProfiles = pluginStore.allProfiles()
+        if let issue = pluginStore.migrationError { globalError = issue }
 
         let initialTarget = AgentTarget(agent: .codex, host: "")
         self.workspaces[initialTarget] = TargetWorkspace(target: initialTarget, defaultProject: defaultLocalProject)
@@ -247,8 +322,10 @@ final class AppModel {
                 self.connections.removeValue(forKey: host)
                 self.globalError = "\(host) · \(reason)"
                 await self.agentPool.invalidate(host: host)
+                await self.historyPool.invalidate(host: host)
             }
         }
+        // Local project membership comes from the current desktop index, never an old all-history snapshot.
     }
 
     var currentWorkspace: TargetWorkspace {
@@ -310,19 +387,32 @@ final class AppModel {
     }
 
     func bootstrap() {
+        let builtAt = (Bundle.main.infoDictionary?["OrbitDeskBuiltAtUTC"] as? String) ?? "dev"
+        appUILog.notice("OrbitDesk bootstrap builtAt=\(builtAt, privacy: .public)")
         refreshConfiguredHosts()
         loadCollaborationRooms()
-        hydrateWorkspaceFromCache(for: target)
-        reloadWorkbenchData()
         Task { await loadThreads(for: target, more: false, force: false) }
         autoConnectSavedSSHHostsOnLaunch()
     }
 
     // MARK: - Local Knowledge Notes, Todos & ZIP Backup
 
-    func reloadWorkbenchData() {
-        let dir = preferences.workspaceDirectory
+    func reloadWorkbenchData(from destination: String? = nil) {
+        guard unsavedNotePath == nil else {
+            globalError = "请先保存当前笔记，再切换或重新读取工作区。"
+            return
+        }
+        guard !loadingWorkbench, !appleNotes.isBusy, !reminders.busy else {
+            globalError = "正在加载或同步，请稍后重试。"
+            return
+        }
+        loadingWorkbench = true
+        let dir = destination ?? preferences.workspaceDirectory
         Task { @MainActor [weak self] in
+            defer {
+                self?.loadingWorkbench = false
+                self?.createAfterLoad = nil
+            }
             do {
                 let (loadedNotes, loadedTodos) = try await Task.detached(priority: .userInitiated) {
                     let notes = try WorkbenchStorage.loadAllNotes(workspacePath: dir)
@@ -330,7 +420,14 @@ final class AppModel {
                     return (notes, todos)
                 }.value
                 guard let self else { return }
-                guard self.preferences.workspaceDirectory == dir else { return }
+                if self.preferences.workspaceDirectory != dir {
+                    self.appleNotes.cancelPending()
+                    self.selectedNotePath = nil
+                    self.noteSelectedFolder = nil
+                    self.selectedTodoId = nil
+                    self.updatePreferences { $0.workspaceDirectory = dir }
+                }
+                self.workbenchReady = true
                 self.notes = loadedNotes
                 if let sel = self.selectedNotePath, !loadedNotes.contains(where: { $0.relativePath == sel }) {
                     self.selectedNotePath = loadedNotes.first?.relativePath
@@ -338,12 +435,15 @@ final class AppModel {
                     self.selectedNotePath = loadedNotes.first?.relativePath
                 }
                 self.todos = loadedTodos
+                self.loadingWorkbench = false
                 self.reminders.attach(self)
                 if let sel = self.selectedTodoId, !loadedTodos.contains(where: { $0.id == sel }) {
                     self.selectedTodoId = loadedTodos.first?.id
                 }
+                if let (title, folder) = self.createAfterLoad {
+                    _ = self.createNewNote(title: title, folder: folder)
+                }
             } catch {
-                guard self?.preferences.workspaceDirectory == dir else { return }
                 self?.globalError = "读取本地数据目录失败：\(error.localizedDescription)"
             }
         }
@@ -371,6 +471,12 @@ final class AppModel {
 
     @discardableResult
     func createNewNote(title: String = "未命名笔记", folder: String = "") -> NoteItem? {
+        guard !loadingWorkbench else { return nil }
+        guard workbenchReady else {
+            createAfterLoad = (title, folder)
+            activeMode = .notes
+            return nil
+        }
         do {
             let note = try WorkbenchStorage.createNote(title: title, folder: folder, workspacePath: preferences.workspaceDirectory)
             notes.insert(note, at: 0)
@@ -384,7 +490,9 @@ final class AppModel {
         }
     }
 
-    func saveNote(_ note: NoteItem) {
+    @discardableResult
+    func saveNote(_ note: NoteItem) -> Bool {
+        guard !loadingWorkbench, workbenchReady else { return false }
         do {
             let saved = try WorkbenchStorage.saveNote(note, workspacePath: preferences.workspaceDirectory)
             if let idx = notes.firstIndex(where: { $0.relativePath == saved.relativePath }) {
@@ -396,8 +504,10 @@ final class AppModel {
             if saved.isLinkedToAppleNotes {
                 appleNotes.scheduleSyncIfLinked(for: saved, model: self)
             }
+            return true
         } catch {
             globalError = "保存笔记失败：\(error.localizedDescription)"
+            return false
         }
     }
 
@@ -545,6 +655,7 @@ final class AppModel {
 
     @discardableResult
     func addTodo(title: String, priority: TodoPriority = .medium, dueDate: Date? = nil, projectTag: String = "") -> TodoItem? {
+        guard workbenchReady, !loadingWorkbench else { return nil }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let item = TodoItem(title: trimmed, priority: priority, dueDate: dueDate, projectTag: projectTag)
@@ -621,8 +732,7 @@ final class AppModel {
         panel.canCreateDirectories = true
         panel.directoryURL = URL(fileURLWithPath: preferences.workspaceDirectory)
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        updatePreferences { $0.workspaceDirectory = url.path }
-        reloadWorkbenchData()
+        reloadWorkbenchData(from: url.path)
     }
 
     func exportWorkspaceZipBackup() {
@@ -631,7 +741,7 @@ final class AppModel {
         let stamp = formatter.string(from: Date())
 
         let panel = NSSavePanel()
-        panel.title = "导出工作区全量 ZIP 备份"
+        panel.title = "导出笔记、图片和待办 ZIP 备份"
         panel.nameFieldStringValue = "OrbitDesk备份-\(stamp).zip"
         panel.allowedContentTypes = [.zip]
         guard panel.runModal() == .OK, let targetURL = panel.url else { return }
@@ -661,9 +771,10 @@ final class AppModel {
     }
 
     func updatePreferences(_ mutate: (inout AppPreferences) -> Void) {
+        let appearance = preferences.appearance
         mutate(&preferences)
         preferences.save()
-        applyAppearance()
+        if preferences.appearance != appearance { applyAppearance() }
     }
 
     func applyAppearance() {
@@ -704,15 +815,7 @@ final class AppModel {
     // MARK: - Sidebar Project Filtering, Pinning & Hiding
 
     func projectFilterResult(for envTarget: AgentTarget) -> ProjectFilterResult {
-        let ws = workspace(for: envTarget)
-        return ProjectFilterEngine.filterAndGroup(
-            threads: ws.threads,
-            target: envTarget,
-            filterText: ws.filterText,
-            preferences: preferences.projectFilter,
-            directoryExistsCache: ws.directoryExistsCache,
-            showAllOverride: showAllProjectsOverride
-        )
+        workspace(for: envTarget).projects(filter: preferences.projectFilter, showAll: showAllProjectsOverride)
     }
 
     func updateProjectFilter(_ mutate: (inout ProjectFilterPreferences) -> Void) {
@@ -853,6 +956,7 @@ final class AppModel {
     @discardableResult
     private func hydrateWorkspaceFromCache(for tgt: AgentTarget, replaceExisting: Bool = false) -> CachedWorkspaceSnapshot? {
         let ws = workspace(for: tgt)
+        guard tgt.isRemote else { return nil }
         let key = cacheKey(for: tgt, archived: ws.showArchived)
         guard let snap = threadCache.snapshot(for: key) else { return nil }
         if replaceExisting || ws.threads.isEmpty {
@@ -862,8 +966,8 @@ final class AppModel {
             if ws.models.isEmpty && !snap.models.isEmpty {
                 ws.models = snap.models
             }
-            for t in snap.threads where !t.cwd.isEmpty {
-                grantRoot(host: tgt.host, cwd: t.cwd)
+            for cwd in Set(snap.threads.map(\.cwd)) where !cwd.isEmpty {
+                grantRoot(host: tgt.host, cwd: cwd)
             }
             ws.refreshDirectoryExistsCache()
         }
@@ -871,6 +975,8 @@ final class AppModel {
     }
 
     func switchTarget(_ next: AgentTarget) {
+        appUILog.notice("switchTarget from=\(self.target.id, privacy: .public) to=\(next.id, privacy: .public)")
+        guard target != next else { return }
         let agentChanged = target.agent != next.agent
         target = next
         if workspaces[next] == nil {
@@ -1178,10 +1284,12 @@ final class AppModel {
 
         forgetSSHHost(host)
         for (key, sessionHost) in sessionHosts where sessionHost == host {
-            activeSessions[key]?.close(reason: "已取消")
+            sends[key]?.cancel()
+        activeSessions[key]?.close(reason: "已取消")
         }
         Task {
             await agentPool.invalidate(host: host)
+            await historyPool.invalidate(host: host)
             await remoteManager.disconnect(host: host)
         }
         connections.removeValue(forKey: host)
@@ -1229,9 +1337,10 @@ final class AppModel {
             }
         }
 
-        let dedupeKey = "\(cKey.storageKey)|more:\(more)"
+        let localIndex = !tgt.isRemote && !showAllProjectsOverride
+        let dedupeKey = "\(cKey.storageKey)|more:\(more)|index:\(localIndex)"
         if let existingTask = inFlightListTasks[dedupeKey] {
-            if !force {
+            if !force && listOwners[dedupeKey] == listSequence[tgt] {
                 await existingTask.value
                 return
             }
@@ -1247,7 +1356,8 @@ final class AppModel {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                if self.inFlightListTasks[dedupeKey] != nil {
+                if self.listOwners[dedupeKey] == runKey {
+                    self.listOwners[dedupeKey] = nil
                     self.inFlightListTasks.removeValue(forKey: dedupeKey)
                 }
                 if self.listSequence[tgt] == runKey {
@@ -1260,7 +1370,18 @@ final class AppModel {
                 let nextCursor: String?
                 var partialNotice = ""
 
-                if tgt.agent == .agy {
+                var localThreads: [ThreadSummary]? = nil
+                if localIndex {
+                    let source = self.effectiveAgySource(for: tgt)
+                    localThreads = try await Task.detached(priority: .userInitiated) {
+                        try LocalSessionIndex.load(agent: tgt.agent, source: source, archived: useArchived)
+                    }.value
+                }
+
+                if let localThreads {
+                    incoming = localThreads
+                    nextCursor = nil
+                } else if tgt.agent == .agy {
                     let source = self.effectiveAgySource(for: tgt)
                     if source == .all && !more {
                         let (merged, notice) = try await self.loadAllAgySources(for: tgt)
@@ -1293,8 +1414,8 @@ final class AppModel {
                 }
 
                 guard self.listSequence[tgt] == runKey else { return }
-                for t in incoming where !t.cwd.isEmpty {
-                    self.grantRoot(host: tgt.host, cwd: t.cwd)
+                for cwd in Set(incoming.map(\.cwd)) where !cwd.isEmpty {
+                    self.grantRoot(host: tgt.host, cwd: cwd)
                 }
                 if more {
                     var seen = Set(ws.threads.map(\.id))
@@ -1317,17 +1438,18 @@ final class AppModel {
                     models: ws.models,
                     updatedAt: ws.lastSyncedAt ?? Date()
                 )
-                self.threadCache.save(snap, for: cKey)
+                if tgt.isRemote { self.threadCache.save(snap, for: cKey) }
 
                 if !useArchived && ws.models.isEmpty {
                     self.loadModelsIfNeeded(for: tgt)
                 }
             } catch {
                 if self.listSequence[tgt] == runKey {
-                    ws.listError = error.localizedDescription
+                    ws.listError = error.localizedDescription + (localIndex ? " 可通过筛选菜单临时显示全部项目。" : "")
                 }
             }
         }
+        listOwners[dedupeKey] = runKey
         inFlightListTasks[dedupeKey] = task
         await task.value
     }
@@ -1436,11 +1558,12 @@ final class AppModel {
             return
         }
         let ws = currentWorkspace
-        if !thread.cwd.isEmpty {
-            ws.expandedProjects.insert(thread.cwd)
+        let groupCwd = (thread.projectRoot?.isEmpty == false) ? thread.projectRoot! : thread.cwd
+        if !groupCwd.isEmpty {
+            ws.expandedProjects.insert(groupCwd)
         }
         if !fork, let existing = ws.chats.values.first(where: { $0.threadId == thread.id }) {
-            if !reload || existing.isBusy {
+            if existing.isBusy || (!reload && existing.error.isEmpty && existing.hasLoadedHistory) {
                 ws.currentChatId = existing.id
                 return
             }
@@ -1462,6 +1585,12 @@ final class AppModel {
             ws.chats[chat.id] = chat
         }
 
+        let tgt = target
+        if !fork, let prev = activeReadTasks[tgt], prev.chatId != chat.id || reload {
+            prev.task.cancel()
+            activeReadTasks.removeValue(forKey: tgt)
+        }
+
         let runKey = UUID().uuidString
         chat.activeRunKey = runKey
         chat.isLoading = true
@@ -1469,18 +1598,29 @@ final class AppModel {
         chat.status = fork ? "正在创建分支" : "读取中"
         ws.currentChatId = chat.id
 
-        let tgt = target
-        Task {
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeReadTasks[tgt]?.runKey == runKey {
+                    self.activeReadTasks.removeValue(forKey: tgt)
+                }
+                if chat.activeRunKey == runKey {
+                    chat.isLoading = false
+                    chat.activeRunKey = nil
+                    chat.status = ""
+                }
+            }
             do {
                 let action: AgentAction = fork
                     ? .fork(id: thread.id, cwd: thread.cwd, turn: turn)
                     : .read(id: thread.id, cwd: thread.cwd)
-                let res = try await runPooledAgentRequest(
+                let res = try await self.runPooledAgentRequest(
                     AgentRequest(key: runKey, target: tgt, action: action, agyDataDir: resolvedDataDir)
                 )
+                guard !Task.isCancelled, chat.activeRunKey == runKey else { return }
                 let resolved = res.thread ?? thread
                 if !resolved.cwd.isEmpty {
-                    grantRoot(host: tgt.host, cwd: resolved.cwd)
+                    self.grantRoot(host: tgt.host, cwd: resolved.cwd)
                 }
                 if fork {
                     ws.threads.removeAll { $0.id == resolved.id }
@@ -1488,7 +1628,7 @@ final class AppModel {
                     forked.parent = thread.id
                     ws.threads.insert(forked, at: 0)
                     ws.refreshDirectoryExistsCache()
-                    threadCache.mutateSnapshots(host: tgt.host, agent: tgt.agent, archived: false) { snap in
+                    self.threadCache.mutateSnapshots(host: tgt.host, agent: tgt.agent, archived: false) { snap in
                         snap.threads.removeAll { $0.id == forked.id }
                         snap.threads.insert(forked, at: 0)
                     }
@@ -1498,13 +1638,20 @@ final class AppModel {
                 chat.model = resolved.model
                 chat.cwd = resolved.cwd
                 chat.messages = res.messages ?? []
+                chat.hasLoadedHistory = true
                 chat.messageLimit = 100
+            } catch is CancellationError {
+                if ws.currentChatId != chat.id && !chat.hasLoadedHistory && chat.messages.isEmpty && chat.draft.isEmpty && !chat.hasUnsaved {
+                    ws.chats.removeValue(forKey: chat.id)
+                }
             } catch {
-                chat.error = error.localizedDescription
+                if !Task.isCancelled, chat.activeRunKey == runKey {
+                    chat.error = error.localizedDescription
+                }
             }
-            chat.isLoading = false
-            chat.activeRunKey = nil
-            chat.status = ""
+        }
+        if !fork {
+            activeReadTasks[tgt] = (chatId: chat.id, runKey: runKey, task: task)
         }
     }
 
@@ -1529,8 +1676,10 @@ final class AppModel {
             chat.title = String(displayTitle.prefix(65))
         }
         chat.messages.append(ChatMessage(role: .user, text: text, attachments: attachments.map(\.summary)))
+        chat.hasLoadedHistory = true
 
-        Task {
+        sends[runKey] = Task {
+            defer { sends.removeValue(forKey: runKey) }
             do {
                 _ = try await runAgentRequest(
                     AgentRequest(
@@ -1566,7 +1715,17 @@ final class AppModel {
     }
 
     func stopCurrentChat() {
-        guard let key = currentWorkspace.currentChat.activeRunKey else { return }
+        let chat = currentWorkspace.currentChat
+        guard let key = chat.activeRunKey else { return }
+        if activeReadTasks[target]?.runKey == key {
+            activeReadTasks[target]?.task.cancel()
+            activeReadTasks.removeValue(forKey: target)
+            chat.isLoading = false
+            chat.activeRunKey = nil
+            chat.status = ""
+            return
+        }
+        sends[key]?.cancel()
         activeSessions[key]?.close(reason: "已取消")
     }
 
@@ -1688,7 +1847,7 @@ final class AppModel {
 
     func archiveProjectThreads(cwd: String, in tgt: AgentTarget) {
         let ws = workspace(for: tgt)
-        let targets = ws.threads.filter { $0.cwd == cwd }
+        let targets = ws.threads.filter { (($0.projectRoot?.isEmpty == false) ? $0.projectRoot! : $0.cwd) == cwd }
         guard !targets.isEmpty else { return }
         let alert = NSAlert()
         alert.alertStyle = .informational
@@ -1725,7 +1884,7 @@ final class AppModel {
 
     func deleteProjectThreads(cwd: String, in tgt: AgentTarget) {
         let ws = workspace(for: tgt)
-        let targets = ws.threads.filter { $0.cwd == cwd }
+        let targets = ws.threads.filter { (($0.projectRoot?.isEmpty == false) ? $0.projectRoot! : $0.cwd) == cwd }
         guard !targets.isEmpty else { return }
         let alert = NSAlert()
         alert.alertStyle = .critical
@@ -1849,7 +2008,9 @@ final class AppModel {
         }
 
         let workDir = AppPreferences.agentWorkingDirectory(for: req.target.agent)
-        return try await agentPool.execute(
+        let pool: PersistentAgentPool
+        if case .read = req.action { pool = historyPool } else { pool = agentPool }
+        return try await pool.execute(
             request: req,
             workingDirectory: workDir,
             knownHosts: knownHosts,
@@ -1876,6 +2037,7 @@ final class AppModel {
             remoteBin = nil
         }
 
+        try Task.checkCancellation()
         let workDir = AppPreferences.agentWorkingDirectory(for: req.target.agent)
         let session = try AgentSession(
             request: req,
@@ -2077,7 +2239,8 @@ final class AppModel {
     // MARK: - Shutdown & Unsaved Protection
 
     func confirmDiscardBeforeQuit() -> Bool {
-        let dirty = dirtyFileSummaries
+        var dirty = dirtyFileSummaries
+        if let unsavedNotePath { dirty.append(unsavedNotePath) }
         guard !dirty.isEmpty else { return true }
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -2088,23 +2251,30 @@ final class AppModel {
         return alert.runModal() == .alertSecondButtonReturn
     }
 
-    func shutdownAll() {
-        for session in activeSessions.values {
-            session.close(reason: "已取消")
-        }
+    func shutdownAll() async {
+        appleNotes.cancelPending()
+        for entry in activeReadTasks.values { entry.task.cancel() }
+        activeReadTasks.removeAll()
+        for task in sends.values { task.cancel() }
+        let sessions = Array(activeSessions.values)
         activeSessions.removeAll()
         sessionHosts.removeAll()
         for task in collabRunningTasks.values {
             task.cancel()
         }
+        roomRuns.removeAll()
         collabRunningTasks.removeAll()
         collabRunningAgents.removeAll()
-        collabStore.saveSync(collabRooms)
-        threadCache.flushSync()
-        Task {
-            await agentPool.closeAll()
-            await remoteManager.closeAll()
+        if collabRoomsLoaded {
+            collabStore.saveSync(collabRooms)
         }
+        threadCache.flushSync()
+        await withTaskGroup(of: Void.self) { group in
+            for session in sessions { group.addTask { await session.shutdown() } }
+            group.addTask { [historyPool] in await historyPool.closeAll() }
+            await agentPool.closeAll()
+        }
+        await remoteManager.closeAll()
     }
 
     // MARK: - Root Authorization Helpers

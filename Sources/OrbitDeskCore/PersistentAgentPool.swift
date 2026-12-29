@@ -81,7 +81,7 @@ public actor PersistentAgentPool {
                 ? ["clientInfo": clientInfo]
                 : ["clientInfo": clientInfo, "protocolVersion": 1, "clientCapabilities": [:]]
 
-            let initResult = try await sendRequest(method: "initialize", params: initParams, timeoutSeconds: 45)
+            let initResult = try await sendRequest(method: "initialize", params: initParams, timeoutSeconds: 45, closeOnCancel: true)
             if isCodex {
                 sendNotification(method: "initialized", params: [:])
             }
@@ -172,7 +172,7 @@ public actor PersistentAgentPool {
                             self.replayHistory = []
                         }
                     }
-                    _ = try await sendRequest(method: "session/load", params: ["sessionId": id, "cwd": cwd, "mcpServers": []], timeoutSeconds: 60)
+                    _ = try await sendRequest(method: "session/load", params: ["sessionId": id, "cwd": cwd, "mcpServers": []], timeoutSeconds: 60, closeOnCancel: true)
                     let msgs = queue.sync { self.replayHistory }
                     return AgentResult(messages: msgs)
                 }
@@ -241,9 +241,14 @@ public actor PersistentAgentPool {
             }
         }
 
+        func shutdown() async {
+            close(reason: "应用退出")
+            await (transport as? ProcessAgentTransport)?.waitForExit()
+        }
+
         func close(reason: String = "连接已关闭") {
-            queue.async { [weak self] in
-                self?.closeOnQueue(reason: reason)
+            queue.async {
+                self.closeOnQueue(reason: reason)
             }
         }
 
@@ -261,33 +266,80 @@ public actor PersistentAgentPool {
             return String(data: data, encoding: .utf8) ?? "{}"
         }
 
-        private func sendRequest(method: String, params: [String: Any], timeoutSeconds: Double) async throws -> [String: Any] {
+        private final class CancelState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var requestId: Int?
+            private var cancelled = false
+
+            func register(_ id: Int) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if cancelled { return false }
+                requestId = id
+                return true
+            }
+
+            func cancel() -> Int? {
+                lock.lock()
+                defer { lock.unlock() }
+                cancelled = true
+                return requestId
+            }
+        }
+
+        private func cancelPendingRequest(id: Int, closeConnection: Bool) {
+            guard let entry = pending.removeValue(forKey: id) else { return }
+            entry.timeout.cancel()
+            entry.continuation.resume(throwing: CancellationError())
+            if closeConnection {
+                closeOnQueue(reason: "已取消")
+            }
+        }
+
+        private func sendRequest(
+            method: String,
+            params: [String: Any],
+            timeoutSeconds: Double,
+            closeOnCancel: Bool = false
+        ) async throws -> [String: Any] {
             let paramsJSON = Self.encodeJSON(params)
             let methodEncoded = (try? JSONSerialization.data(withJSONObject: [method]))
                 .flatMap { String(data: $0, encoding: .utf8) }
                 .map { String($0.dropFirst().dropLast()) } ?? "\"\(method)\""
+            let cancelState = CancelState()
 
-            return try await withCheckedThrowingContinuation { continuation in
-                queue.async { [weak self] in
-                    guard let self else {
-                        continuation.resume(throwing: TransportClosedError("连接已释放"))
-                        return
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    queue.async { [weak self] in
+                        guard let self else {
+                            continuation.resume(throwing: TransportClosedError("连接已释放"))
+                            return
+                        }
+                        if self.closed {
+                            continuation.resume(throwing: TransportClosedError(self.closeReasonFallback()))
+                            return
+                        }
+                        self.sequence += 1
+                        let id = self.sequence
+                        guard cancelState.register(id) else {
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
+                        let timeoutWork = DispatchWorkItem { [weak self] in
+                            guard let self, let entry = self.pending.removeValue(forKey: id) else { return }
+                            entry.continuation.resume(throwing: CoreError("请求 \(method) 超时（\(Int(timeoutSeconds))s），请检查网络或 CLI 状态。"))
+                            self.closeOnQueue(reason: "请求超时")
+                        }
+                        self.pending[id] = (continuation: continuation, timeout: timeoutWork)
+                        let line = "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\(methodEncoded),\"params\":\(paramsJSON)}"
+                        self.transport.writeLine(line)
+                        self.queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutWork)
                     }
-                    if self.closed {
-                        continuation.resume(throwing: TransportClosedError(self.closeReasonFallback()))
-                        return
-                    }
-                    self.sequence += 1
-                    let id = self.sequence
-                    let timeoutWork = DispatchWorkItem { [weak self] in
-                        guard let self, let entry = self.pending.removeValue(forKey: id) else { return }
-                        entry.continuation.resume(throwing: CoreError("请求 \(method) 超时（\(Int(timeoutSeconds))s），请检查网络或 CLI 状态。"))
-                        self.closeOnQueue(reason: "请求超时")
-                    }
-                    self.pending[id] = (continuation: continuation, timeout: timeoutWork)
-                    let line = "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\(methodEncoded),\"params\":\(paramsJSON)}"
-                    self.transport.writeLine(line)
-                    self.queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutWork)
+                }
+            } onCancel: { [weak self] in
+                guard let id = cancelState.cancel() else { return }
+                self?.queue.async { [weak self] in
+                    self?.cancelPendingRequest(id: id, closeConnection: closeOnCancel)
                 }
             }
         }
@@ -419,7 +471,7 @@ public actor PersistentAgentPool {
     private let transportFactory: TransportFactory
     private var connections: [PoolKey: PooledConnection] = [:]
     private var lockedKeys: Set<PoolKey> = []
-    private var waiters: [PoolKey: [CheckedContinuation<Void, Never>]] = [:]
+    private var waiters: [PoolKey: [(id: UUID, continuation: CheckedContinuation<Void, Error>)]] = [:]
     private var reaperTask: Task<Void, Never>?
 
     public init(
@@ -451,7 +503,7 @@ public actor PersistentAgentPool {
         let key = PoolKey(target: request.target, agyDataDir: request.agyDataDir)
         scheduleReaperIfNeeded()
 
-        await acquireLock(for: key)
+        try await acquireLock(for: key)
         defer { releaseLock(for: key) }
 
         do {
@@ -464,6 +516,7 @@ public actor PersistentAgentPool {
                 remoteBinaryPath: remoteBinaryPath
             )
         } catch is TransportClosedError {
+            try Task.checkCancellation()
             // Reconnect once transparently if a warm connection went stale
             evict(key: key, reason: "重连刷新")
             do {
@@ -525,12 +578,13 @@ public actor PersistentAgentPool {
         }
     }
 
-    public func closeAll() {
+    public func closeAll() async {
         reaperTask?.cancel()
         reaperTask = nil
-        let all = Array(connections.keys)
-        for key in all {
-            evict(key: key, reason: "应用退出")
+        let all = Array(connections.values)
+        connections.removeAll()
+        await withTaskGroup(of: Void.self) { group in
+            for conn in all { group.addTask { await conn.shutdown() } }
         }
     }
 
@@ -538,14 +592,41 @@ public actor PersistentAgentPool {
         connections.values.filter { !$0.isClosed }.count
     }
 
-    private func acquireLock(for key: PoolKey) async {
+    private func acquireLock(for key: PoolKey) async throws {
+        try Task.checkCancellation()
         if !lockedKeys.contains(key) {
             lockedKeys.insert(key)
             return
         }
-        await withCheckedContinuation { cont in
-            waiters[key, default: []].append(cont)
+        let waiterId = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                if !self.lockedKeys.contains(key) {
+                    self.lockedKeys.insert(key)
+                    cont.resume()
+                    return
+                }
+                self.waiters[key, default: []].append((id: waiterId, continuation: cont))
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(for: key, id: waiterId) }
         }
+    }
+
+    private func cancelWaiter(for key: PoolKey, id: UUID) {
+        guard var queue = waiters[key],
+              let idx = queue.firstIndex(where: { $0.id == id }) else { return }
+        let entry = queue.remove(at: idx)
+        if queue.isEmpty {
+            waiters.removeValue(forKey: key)
+        } else {
+            waiters[key] = queue
+        }
+        entry.continuation.resume(throwing: CancellationError())
     }
 
     private func releaseLock(for key: PoolKey) {
@@ -556,7 +637,7 @@ public actor PersistentAgentPool {
             } else {
                 waiters[key] = queue
             }
-            next.resume()
+            next.continuation.resume()
         } else {
             lockedKeys.remove(key)
         }

@@ -13,7 +13,7 @@ struct ConversationView: View {
     @State private var suppressAppearTracking = false
 
     var body: some View {
-        let turns = ConversationOutlineBuilder.turns(from: chat.messages)
+        let turns = chat.turns
 
         VStack(spacing: 0) {
             GeometryReader { geo in
@@ -113,7 +113,7 @@ struct ConversationView: View {
                             .frame(maxWidth: .infinity)
                         }
                         .onChange(of: chat.messages.count) { _, _ in
-                            activeTurnId = ConversationOutlineBuilder.turns(from: chat.messages).last?.id
+                            activeTurnId = chat.turns.last?.id
                             withAnimation(.easeOut(duration: 0.15)) {
                                 proxy.scrollTo("bottom-anchor", anchor: .bottom)
                             }
@@ -122,7 +122,7 @@ struct ConversationView: View {
                             proxy.scrollTo("bottom-anchor", anchor: .bottom)
                         }
                         .onChange(of: chat.id) { _, _ in
-                            activeTurnId = ConversationOutlineBuilder.turns(from: chat.messages).last?.id
+                            activeTurnId = chat.turns.last?.id
                             highlightedTurnId = nil
                             proxy.scrollTo("bottom-anchor", anchor: .bottom)
                         }
@@ -346,6 +346,7 @@ private struct AgentWelcomeCanvas: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .workspaceEntrance(after: 0.045, lift: 5)
 
             // Quick Project Switcher & Environment Actions
             WelcomeWrapLayout(spacing: 8, rowSpacing: 8) {
@@ -436,6 +437,7 @@ private struct AgentWelcomeCanvas: View {
                 }
             }
             .frame(maxWidth: 580)
+            .workspaceEntrance(after: 0.085, lift: 6)
 
             // 3 Airy Starter Cards (adapts cleanly to narrow split panes via ViewThatFits)
             ViewThatFits(in: .horizontal) {
@@ -453,6 +455,7 @@ private struct AgentWelcomeCanvas: View {
                 }
                 .frame(maxWidth: 460)
             }
+            .workspaceEntrance(after: 0.12, lift: 7)
 
             // Quiet footer info + shortcut hint
             VStack(spacing: 6) {
@@ -482,8 +485,10 @@ private struct AgentWelcomeCanvas: View {
                 .foregroundStyle(MacTheme.textTertiary)
             }
             .padding(.top, 2)
+            .workspaceEntrance(after: 0.14, lift: 5)
         }
         .padding(.vertical, 12)
+        .focusEffectDisabled()
     }
 
     private func shortcutHint(key: String, label: String) -> some View {

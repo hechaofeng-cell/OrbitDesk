@@ -5,39 +5,46 @@ import SwiftUI
 /// real directory paths, missing-folder badges, and one-click archive/delete cleanup.
 struct SidebarView: View {
     @Environment(AppModel.self) private var model
-    @State private var collapsedEnvironments: Set<String> = []
+    @State private var visitedModes: Set<WorkspaceMode> = [.agent]
 
     var body: some View {
         @Bindable var model = model
-        @Bindable var activeWs = model.currentWorkspace
 
         VStack(spacing: 0) {
-            // Top Compact Workspace Switcher (对话 / 笔记 / 待办) — zero extra sidebars!
-            Picker("工作区模式", selection: $model.activeMode) {
-                ForEach(WorkspaceMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-            .padding(.horizontal, 10)
-            .padding(.top, 8)
-            .padding(.bottom, 8)
+            GlassSegments("工作区模式", selection: $model.activeMode, height: 34, title: \.rawValue)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
 
-            Group {
-                switch model.activeMode {
-                case .agent:
-                    agentSidebarContent(activeWs: activeWs)
-                case .collab:
+            ZStack {
+                if visitedModes.contains(.agent) || model.activeMode == .agent {
+                    AgentSidebarContent()
+                        .opacity(model.activeMode == .agent ? 1 : 0)
+                        .allowsHitTesting(model.activeMode == .agent)
+                        .accessibilityHidden(model.activeMode != .agent)
+                }
+                if visitedModes.contains(.collab) || model.activeMode == .collab {
                     CollabSidebarContent()
-                case .notes:
-                    NotesSidebarContent()
-                case .todos:
-                    TodosSidebarContent()
+                        .opacity(model.activeMode == .collab ? 1 : 0)
+                        .allowsHitTesting(model.activeMode == .collab)
+                        .accessibilityHidden(model.activeMode != .collab)
+                }
+                if visitedModes.contains(.notes) || model.activeMode == .notes {
+                    WorkbenchSidebar(notes: true)
+                        .opacity(model.activeMode == .notes ? 1 : 0)
+                        .allowsHitTesting(model.activeMode == .notes)
+                        .accessibilityHidden(model.activeMode != .notes)
+                }
+                if visitedModes.contains(.todos) || model.activeMode == .todos {
+                    WorkbenchSidebar(notes: false)
+                        .opacity(model.activeMode == .todos ? 1 : 0)
+                        .allowsHitTesting(model.activeMode == .todos)
+                        .accessibilityHidden(model.activeMode != .todos)
                 }
             }
-            .frame(maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onChange(of: model.activeMode) { _, mode in
+                visitedModes.insert(mode)
+            }
 
             Divider().opacity(0.45)
 
@@ -68,30 +75,26 @@ struct SidebarView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
         }
+        .focusEffectDisabled()
     }
+}
 
-    @ViewBuilder
-    private func agentSidebarContent(activeWs: TargetWorkspace) -> some View {
+private struct AgentSidebarContent: View {
+    @Environment(AppModel.self) private var model
+    @State private var collapsedEnvironments: Set<String> = []
+
+    var body: some View {
         @Bindable var model = model
-        @Bindable var activeWs = activeWs
+        @Bindable var activeWs = model.currentWorkspace
         VStack(spacing: 0) {
             // Codex-style Quiet Header Actions
             VStack(spacing: 6) {
                 // Compact Agent Switcher (Codex / Antigravity)
                 HStack(spacing: 6) {
-                    Picker("Agent", selection: Binding(
+                    GlassSegments("Agent", selection: Binding(
                         get: { model.target.agent },
-                        set: { newAgent in
-                            model.switchTarget(AgentTarget(agent: newAgent, host: model.target.host))
-                        }
-                    )) {
-                        ForEach(AgentKind.allCases) { agent in
-                            Text(agent.displayName).tag(agent)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .controlSize(.small)
+                        set: { model.switchTarget(AgentTarget(agent: $0, host: model.target.host)) }
+                    ), height: 30, title: \.displayName)
 
                     let anyLoading = model.unifiedTargetsForCurrentAgent.contains { model.workspace(for: $0).isLoadingList }
                     Button {
@@ -118,17 +121,10 @@ struct SidebarView: View {
                         Text("数据源")
                             .font(.system(size: 11))
                             .foregroundStyle(MacTheme.textTertiary)
-                        Picker("Antigravity 数据源", selection: Binding(
+                        GlassSegments("Antigravity 数据源", selection: Binding(
                             get: { model.preferences.agyDataSource },
-                            set: { newSource in model.setAgyDataSource(newSource) }
-                        )) {
-                            ForEach(AgyDataSource.allCases) { src in
-                                Text(src.label).tag(src)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .controlSize(.mini)
+                            set: { model.setAgyDataSource($0) }
+                        ), height: 26, title: \.label)
                     }
                     .help("「全部」合并桌面端 (~/.gemini/antigravity) 与 CLI (~/.gemini/antigravity-cli) 的会话")
                 }
@@ -365,7 +361,7 @@ private struct EnvironmentTreeSection: View {
         let isRemoteConnected = !envTarget.isRemote || model.connections[envTarget.host] != nil
         let filterResult = model.projectFilterResult(for: envTarget)
 
-        VStack(alignment: .leading, spacing: 2) {
+        LazyVStack(alignment: .leading, spacing: 2) {
             // Environment Tree Header
             HStack(spacing: 5) {
                 Button {
@@ -663,7 +659,7 @@ private struct ProjectGroupRow: View {
 
     var body: some View {
         let isPreviewHidden = model.showAllProjectsOverride && (group.isExplicitlyHidden || group.isTempOrScratch)
-        VStack(alignment: .leading, spacing: 1) {
+        LazyVStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 5) {
                 Button(action: onToggleFold) {
                     HStack(alignment: .center, spacing: 5) {
@@ -1121,5 +1117,17 @@ private struct ThreadListRow: View {
         }
         .padding(.horizontal, 6)
         .help("\(thread.title)\n\(thread.cwd)")
+    }
+}
+
+private struct WorkbenchSidebar: View {
+    @Environment(AppModel.self) private var model
+    let notes: Bool
+
+    var body: some View {
+        Group {
+            if notes { NotesSidebarContent() } else { TodosSidebarContent() }
+        }
+        .disabled(!model.workbenchReady || model.loadingWorkbench)
     }
 }

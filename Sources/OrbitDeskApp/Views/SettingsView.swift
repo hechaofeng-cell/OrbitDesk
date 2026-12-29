@@ -64,6 +64,21 @@ struct SettingsView: View {
                 }
             }
 
+            LabeledContent("系统权限") {
+                Button("打开文件与文件夹设置") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                Button("打开完全磁盘访问权限") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            }
+            Text("由 macOS 授权。使用笔记和待办只需允许数据目录访问。完全磁盘访问会扩大应用及其工具可读取的范围。")
+                .font(.caption).foregroundStyle(.secondary)
+
             LabeledContent("本地数据目录") {
                 HStack(spacing: 6) {
                     Text(model.preferences.workspaceDirectory.abbreviatedHomePath)
@@ -87,7 +102,7 @@ struct SettingsView: View {
 
             LabeledContent("备份与索引") {
                 HStack(spacing: 8) {
-                    Text("\(model.notes.count) 篇笔记 · \(model.todos.count) 条待办")
+                    Text(!model.workbenchReady ? "首次打开笔记或待办时加载" : "\(model.notes.count) 篇笔记 · \(model.todos.count) 条待办")
                         .font(.system(size: 11.5))
                         .foregroundStyle(MacTheme.textTertiary)
                     Spacer()
@@ -232,7 +247,7 @@ struct SettingsView: View {
                     .controlSize(.small)
 
                     Spacer()
-                    Text("配置保存在 Application Support/OrbitDesk/plugins.json (0600)")
+                    Text("配置保存于 plugins.json，密钥保存于系统钥匙串")
                         .font(.system(size: 10))
                         .foregroundStyle(MacTheme.textTertiary)
                 }
@@ -356,8 +371,13 @@ private struct AgentProfileEditorSheet: View {
                     TextField("Base URL", text: $draft.baseURL, prompt: Text("http://localhost:11434/v1"))
                     TextField("模型名称", text: $draft.modelName, prompt: Text("qwen2.5-coder:14b"))
                     TextField("API Key 环境变量（推荐）", text: $draft.apiKeyEnvVar, prompt: Text("OPENAI_API_KEY（本地 Ollama 可留空）"))
-                    SecureField("或直接填写 API Key（可选）", text: $draft.apiKeyDirect)
+                    SecureField("API Key（存入系统钥匙串）", text: $draft.apiKeyDirect)
+                    if draft.credentialID != nil {
+                        Button("移除已保存的密钥") { draft.credentialID = nil }
+                        Text("更换服务地址时需重新输入密钥。").font(.caption)
+                    }
                 } else {
+                    Text("仅限可信插件单独使用完全访问。建议使用 stdin，命令行参数可能被其他进程看到。").font(.caption)
                     TextField("可执行文件路径或命令名", text: $draft.executable, prompt: Text("/usr/local/bin/my-agent"))
                     TextField("启动参数（空格分隔）", text: $argumentsText, prompt: Text(draft.protocolKind == .genericACP ? "acp --stdio" : "-p {{prompt}}"))
                     Toggle("允许在远端 SSH 主机执行（需远端已安装该命令）", isOn: $draft.supportsRemoteSSH)

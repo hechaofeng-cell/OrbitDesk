@@ -497,13 +497,20 @@ public enum PromptAttachmentLoader {
     }
 
     private static func runUnzip(archivePath: String, patterns: [String], destinationDir: String) throws {
+        let inventory = Process()
+        inventory.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        inventory.arguments = ["-l", archivePath] + patterns
+        let listing = try BoundedProcess().run(inventory, timeout: 15)
+        guard inventory.terminationStatus <= 1,
+              let summary = String(decoding: listing.out, as: UTF8.self).split(whereSeparator: \.isNewline).last,
+              let total = summary.split(whereSeparator: \.isWhitespace).first.flatMap({ Int($0) }),
+              (0...maxDocumentFileBytes).contains(total) else {
+            throw CoreError("Office 文件内容超过 200 MB 或无法验证解压大小。")
+        }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
         proc.arguments = ["-q", "-o", archivePath] + patterns + ["-d", destinationDir]
-        proc.standardOutput = Pipe()
-        proc.standardError = Pipe()
-        try proc.run()
-        proc.waitUntilExit()
+        _ = try BoundedProcess().run(proc, timeout: 60)
         // Exit code 0 = ok, 1 = minor warning, 11 = optional glob (e.g. notesSlides) not present
         guard proc.terminationStatus == 0 || proc.terminationStatus == 1 || proc.terminationStatus == 11 else {
             throw CoreError("无法解压 Office 文档（code=\(proc.terminationStatus)），请确认文件未加密或损坏。")

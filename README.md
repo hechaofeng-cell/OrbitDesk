@@ -10,7 +10,7 @@ OrbitDesk 是一款由 **[hechaofeng-cell](https://github.com/hechaofeng-cell)**
 
 - **纯原生 macOS 体验**
   - `NavigationSplitView` 原生毛玻璃侧栏、Unified Toolbar、MenuBarExtra 菜单栏常驻、标准 macOS 快捷键（`⌘N`、`⇧⌘G`、`⌘O`、`⌘S`、`⌘K`、`⌘\`、`⌘⇧E`、`⇧⌘R`、`⌘R`、`⌘,`）。
-  - 简洁单行项目树：默认隐藏已删除的本机旧目录记录，悬停/右键可定位或拷贝完整路径。
+  - 简洁单行项目树：启动时不逐个检查外部历史目录，悬停/右键可定位或拷贝完整路径。
 - **统一管理本机与 SSH 远端 Agent（Codex & Antigravity）**
   - 同时接入 `codex app-server` 与 `agy acp`（JSON-RPC 2.0），Antigravity 支持切换「全部 / 桌面端 / CLI」数据源，并在连接 SSH 时自动识别远端目录与授权状态。
   - **SWR 本地磁盘缓存 + 常驻 RPC 连接池**：会话列表与模型目录自动缓存至 `Application Support/OrbitDesk/cache/`，冷启动秒开、超期后台静默刷新；常驻 `PersistentAgentPool`（空闲 4 分钟自动回收、断线透明重连）配合 `-oGSSAPIAuthentication=no` 与远端二进制路径缓存，大幅缩短本机与 SSH 响应延迟。
@@ -31,7 +31,14 @@ OrbitDesk 是一款由 **[hechaofeng-cell](https://github.com/hechaofeng-cell)**
     - **通用命令行 CLI**（支持 `{{prompt}}` / `{{cwd}}` 或 stdin 流式输入，支持可选远端 SSH 执行）
 - **原生文档检查器 + 轻量化知识笔记与待办**
   - 右侧可拖拽 `HSplitView` 多标签文档检查器（单聊与协作室共享），支持目录树、Markdown 实时编辑/分段、代码语法高亮、原生 **PDFKit** 批注、Quick Look 与离线沙箱 `.docx` 编辑器，以及文件版本冲突保护。
-  - 内置本地 Markdown 知识笔记、待办清单与原生全量 ZIP 备份（`⇧⌘B`）。
+  - 内置本地 Markdown 知识笔记、待办清单与笔记、图片和待办 ZIP 备份（`⇧⌘B`）。
+
+## 文件访问与插件权限
+
+- 启动时不加载笔记和待办。打开相关页面后才读取工作区并启动已启用的提醒事项同步。默认目录仍为 `~/Documents/OrbitDesk`。可在设置中选择其他目录或打开 macOS 隐私设置。
+- 新配置默认关闭 SSH 自动连接。ZIP 仅收录非隐藏 Markdown 笔记、支持的图片和待办，排除符号链接。
+- 自定义 CLI 和 ACP 需要单独选择完全访问。仅运行你信任的程序。HTTP 插件发送前会确认接收方，非本机服务要求 HTTPS，直接输入的密钥存入系统钥匙串。
+- Antigravity CLI 删除失败时保留原数据。桌面端会话请在原应用内删除。
 
 ## 环境要求
 

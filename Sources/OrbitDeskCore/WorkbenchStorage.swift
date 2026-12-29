@@ -20,6 +20,9 @@ public enum WorkbenchStorage {
         let notesDir = (workspacePath as NSString).appendingPathComponent("notes")
         let assetsDir = (workspacePath as NSString).appendingPathComponent("assets")
         try fm.createDirectory(atPath: workspacePath, withIntermediateDirectories: true)
+        for name in ["notes", "assets"] {
+            _ = try safeSubpath(baseDir: workspacePath, relPath: name)
+        }
         try fm.createDirectory(atPath: notesDir, withIntermediateDirectories: true)
         try fm.createDirectory(atPath: assetsDir, withIntermediateDirectories: true)
     }
@@ -182,6 +185,7 @@ public enum WorkbenchStorage {
         try ensureWorkspaceDirectories(at: workspacePath)
         let notesRoot = (workspacePath as NSString).appendingPathComponent("notes")
         let targetURL = try safeSubpath(baseDir: notesRoot, relPath: note.relativePath)
+        guard targetURL.pathExtension.lowercased() == "md" else { throw CoreError("无效笔记路径。") }
         try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
         var updated = note
@@ -201,7 +205,7 @@ public enum WorkbenchStorage {
 
         var candidateRel = cleanFolder.isEmpty ? "\(baseName).md" : "\(cleanFolder)/\(baseName).md"
         var index = 2
-        while FileManager.default.fileExists(atPath: (notesRoot as NSString).appendingPathComponent(candidateRel)) {
+        while FileManager.default.fileExists(atPath: try safeSubpath(baseDir: notesRoot, relPath: candidateRel).path) {
             candidateRel = cleanFolder.isEmpty ? "\(baseName) \(index).md" : "\(cleanFolder)/\(baseName) \(index).md"
             index += 1
         }
@@ -222,7 +226,12 @@ public enum WorkbenchStorage {
 
     public static func deleteNote(relativePath: String, workspacePath: String) throws {
         let notesRoot = (workspacePath as NSString).appendingPathComponent("notes")
+        try ensureWorkspaceDirectories(at: workspacePath)
         let targetURL = try safeSubpath(baseDir: notesRoot, relPath: relativePath)
+        guard targetURL.pathExtension.lowercased() == "md",
+              try targetURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw CoreError("只能删除普通 Markdown 笔记。")
+        }
         if FileManager.default.fileExists(atPath: targetURL.path) {
             try FileManager.default.removeItem(at: targetURL)
         }
@@ -359,34 +368,14 @@ public enum WorkbenchStorage {
         let cleaned = trimmed.removingPercentEncoding ?? trimmed
         let fm = FileManager.default
 
-        if cleaned.hasPrefix("file://"), let fileURL = URL(string: trimmed), fm.fileExists(atPath: fileURL.path) {
-            return fileURL
+        guard !cleaned.hasPrefix("/"), !cleaned.contains("://") else { return nil }
+        let noteDir = ("notes/" + (noteRelativePath ?? "note.md") as NSString).deletingLastPathComponent
+        for relative in [cleaned, noteDir + "/" + cleaned] {
+            guard let url = try? safeSubpath(baseDir: workspacePath, relPath: relative),
+                  supportedImageExtensions.contains(url.pathExtension.lowercased()),
+                  fm.fileExists(atPath: url.path) else { continue }
+            return url
         }
-        if cleaned.hasPrefix("/") {
-            return fm.fileExists(atPath: cleaned) ? URL(fileURLWithPath: cleaned) : nil
-        }
-
-        // 1. Direct relative to workspace root (`assets/xxx.png`)
-        if let direct = try? safeSubpath(baseDir: workspacePath, relPath: cleaned),
-           fm.fileExists(atPath: direct.path) {
-            return direct
-        }
-
-        // 2. Relative to the note's directory inside `<workspace>/notes/...` (handles `../assets/xxx.png` too)
-        let notesRoot = (workspacePath as NSString).appendingPathComponent("notes")
-        let noteDir: URL
-        if let noteRelativePath, !noteRelativePath.isEmpty {
-            noteDir = URL(fileURLWithPath: notesRoot).appendingPathComponent(noteRelativePath).deletingLastPathComponent()
-        } else {
-            noteDir = URL(fileURLWithPath: notesRoot)
-        }
-        let resolved = noteDir.appendingPathComponent(cleaned).standardizedFileURL
-        let wsCanon = URL(fileURLWithPath: workspacePath).standardizedFileURL.path
-        if (resolved.path == wsCanon || resolved.path.hasPrefix(wsCanon + "/")),
-           fm.fileExists(atPath: resolved.path) {
-            return resolved
-        }
-
         return nil
     }
 
@@ -416,7 +405,7 @@ public enum WorkbenchStorage {
 
     public static func loadTodos(workspacePath: String) throws -> [TodoItem] {
         try ensureWorkspaceDirectories(at: workspacePath)
-        let fileURL = URL(fileURLWithPath: workspacePath).appendingPathComponent("todos.json")
+        let fileURL = try safeSubpath(baseDir: workspacePath, relPath: "todos.json")
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return [] }
         let data = try Data(contentsOf: fileURL)
         let decoder = JSONDecoder()
@@ -426,7 +415,7 @@ public enum WorkbenchStorage {
 
     public static func saveTodos(_ todos: [TodoItem], workspacePath: String) throws {
         try ensureWorkspaceDirectories(at: workspacePath)
-        let fileURL = URL(fileURLWithPath: workspacePath).appendingPathComponent("todos.json")
+        let fileURL = try safeSubpath(baseDir: workspacePath, relPath: "todos.json")
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
@@ -434,60 +423,68 @@ public enum WorkbenchStorage {
         try atomicWrite(data, to: fileURL)
     }
 
-    private static func countBackupFiles(at rootURL: URL) -> Int {
-        let fm = FileManager.default
-        var fileCount = 0
-        if let enumerator = fm.enumerator(at: rootURL, includingPropertiesForKeys: [.isRegularFileKey]) {
-            for case let url as URL in enumerator {
-                if url.lastPathComponent.hasSuffix(".tmp") || url.lastPathComponent == ".DS_Store" { continue }
-                if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
-                    fileCount += 1
-                }
-            }
-        }
-        return fileCount
+    public static func exportBackupZip(workspacePath: String, destinationZipPath: String) async throws -> BackupStats {
+        try await Task.detached(priority: .utility) {
+            try buildBackup(workspacePath: workspacePath, destinationZipPath: destinationZipPath)
+        }.value
     }
 
-    // MARK: - Native macOS ZIP Backup
-
-    public static func exportBackupZip(workspacePath: String, destinationZipPath: String) async throws -> BackupStats {
+    private static func buildBackup(workspacePath: String, destinationZipPath: String) throws -> BackupStats {
         try ensureWorkspaceDirectories(at: workspacePath)
         let fm = FileManager.default
-        let destURL = URL(fileURLWithPath: destinationZipPath)
-        try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if fm.fileExists(atPath: destinationZipPath) {
-            try fm.removeItem(atPath: destinationZipPath)
-        }
-
-        let rootURL = URL(fileURLWithPath: workspacePath)
-        let fileCount = countBackupFiles(at: rootURL)
-
-        return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
-                proc.currentDirectoryURL = rootURL
-                proc.arguments = ["-r", "-q", destinationZipPath, ".", "-x", "*.tmp", "*.DS_Store"]
-                let errPipe = Pipe()
-                proc.standardError = errPipe
-                do {
-                    try proc.run()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    proc.waitUntilExit()
-                    // zip exits 12 when workspace is completely empty; treat as error only on real failures
-                    if proc.terminationStatus != 0 && proc.terminationStatus != 12 {
-                        let errStr = String(data: errData, encoding: .utf8) ?? "ZIP 打包失败。"
-                        continuation.resume(throwing: CoreError(errStr.trimmingCharacters(in: .whitespacesAndNewlines)))
-                        return
-                    }
-                    let attrs = try? FileManager.default.attributesOfItem(atPath: destinationZipPath)
-                    let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-                    continuation.resume(returning: BackupStats(zipPath: destinationZipPath, fileCount: fileCount, sizeBytes: size))
-                } catch {
-                    continuation.resume(throwing: CoreError("无法启动系统 zip 工具：\(error.localizedDescription)"))
-                }
+        let root = URL(fileURLWithPath: workspacePath).standardizedFileURL
+        let dest = URL(fileURLWithPath: destinationZipPath)
+        guard dest.pathExtension.lowercased() == "zip" else { throw CoreError("请选择 ZIP 文件。") }
+        let temp = dest.deletingLastPathComponent().appendingPathComponent(".orbit-\(UUID()).zip")
+        defer { try? fm.removeItem(at: temp) }
+        var files = [String]()
+        for name in ["notes", "assets"] {
+            var failure: Error?
+            guard let items = fm.enumerator(at: root.appendingPathComponent(name),
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles],
+                errorHandler: { _, error in failure = error; return false }) else { throw CoreError("无法读取备份目录。") }
+            for case let item as URL in items {
+                let values = try item.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isSymbolicLink != true, values.isRegularFile == true else { continue }
+                let ext = item.pathExtension.lowercased()
+                guard name == "notes" ? ext == "md" : supportedImageExtensions.contains(ext) else { continue }
+                let relative = item.pathComponents.suffix(items.level).joined(separator: "/")
+                let entry = name + "/" + relative
+                guard !relative.contains(where: { $0.isNewline }) else { throw CoreError("文件名含换行，无法备份。") }
+                _ = try safeSubpath(baseDir: workspacePath, relPath: entry)
+                files.append(entry)
             }
+            if let failure { throw failure }
         }
+        if fm.fileExists(atPath: try safeSubpath(baseDir: workspacePath, relPath: "todos.json").path) {
+            files.append("todos.json")
+        }
+        guard !files.isEmpty else { throw CoreError("暂无可备份的数据。") }
+        let list = Data((files.joined(separator: "\n") + "\n").utf8)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        proc.currentDirectoryURL = root
+        proc.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
+        proc.arguments = ["-q", "-y", "-MM", "-T", temp.path, "-@"]
+        let input = Pipe()
+        proc.standardInput = input
+        try proc.run()
+        do {
+            try input.fileHandleForWriting.write(contentsOf: list)
+            try input.fileHandleForWriting.close()
+        } catch {
+            try? input.fileHandleForWriting.close()
+            proc.waitUntilExit()
+            throw error
+        }
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0,
+              let size = try temp.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 else {
+            throw CoreError("ZIP 校验失败，已保留原备份。")
+        }
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp.path)
+        guard rename(temp.path, dest.path) == 0 else { throw CoreError("无法替换备份。") }
+        return BackupStats(zipPath: dest.path, fileCount: files.count, sizeBytes: Int64(size))
     }
 
     // MARK: - Helpers
@@ -495,14 +492,26 @@ public enum WorkbenchStorage {
     private static func safeSubpath(baseDir: String, relPath: String) throws -> URL {
         let base = URL(fileURLWithPath: baseDir).standardizedFileURL
         let target = base.appendingPathComponent(relPath).standardizedFileURL
-        guard target.path == base.path || target.path.hasPrefix(base.path + "/") else {
+        guard !relPath.hasPrefix("/"), target.path.hasPrefix(base.path + "/"), !relPath.contains("\0") else {
             throw CoreError("文件路径超出数据目录范围。")
+        }
+        var probe = base
+        for component in target.pathComponents.dropFirst(base.pathComponents.count) {
+            probe.appendPathComponent(component, isDirectory: false)
+            var info = stat()
+            if lstat(probe.path, &info) == 0 {
+                let type = info.st_mode & S_IFMT
+                guard type == S_IFDIR || (type == S_IFREG && info.st_nlink == 1 && probe.path == target.path) else {
+                    throw CoreError("不允许访问链接或特殊文件。")
+                }
+            } else if errno != ENOENT { throw CoreError("无法验证工作区路径。") }
         }
         return target
     }
 
     private static func atomicWrite(_ data: Data, to url: URL) throws {
         let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: tmp) }
         try data.write(to: tmp, options: .atomic)
         if FileManager.default.fileExists(atPath: url.path) {
             _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)

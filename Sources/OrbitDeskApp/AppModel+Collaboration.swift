@@ -71,6 +71,7 @@ extension AppModel {
 
     func loadCollaborationRooms() {
         let loaded = collabStore.loadAll()
+        collabRoomsLoaded = true
         if loaded.isEmpty {
             let initial = CollabRoom(
                 title: "默认协作室",
@@ -92,6 +93,7 @@ extension AppModel {
     }
 
     func persistCollabRooms() {
+        guard collabRoomsLoaded else { return }
         collabStore.saveAsync(collabRooms)
     }
 
@@ -240,10 +242,11 @@ extension AppModel {
     }
 
     func isCollabRoomBusy(_ roomId: UUID) -> Bool {
-        !(collabRunningAgents[roomId]?.isEmpty ?? true)
+        roomRuns[roomId] != nil || !(collabRunningAgents[roomId]?.isEmpty ?? true)
     }
 
     func stopCollabRoom(_ roomId: UUID) {
+        roomRuns[roomId] = nil
         collabRunningTasks[roomId]?.cancel()
         collabRunningTasks.removeValue(forKey: roomId)
         collabRunningAgents.removeValue(forKey: roomId)
@@ -289,6 +292,21 @@ extension AppModel {
             targets = participants
         }
 
+        let external = targets.filter { $0.protocolKind == .commandCLI || $0.protocolKind == .genericACP }
+        if !external.isEmpty && (targets.count > 1 || collabRooms[roomIdx].permissionMode != .fullAccess) {
+            globalError = "自定义命令和 ACP 插件无法强制隔离。请仅对可信插件单独使用完全访问。"
+            return
+        }
+        let receivers = targets.filter { $0.protocolKind == .openAICompatible }
+        if !receivers.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "允许向以下服务发送协作内容？"
+            alert.informativeText = receivers.map { "\($0.name) · \(URL(string: $0.baseURL)?.host ?? "未知地址")" }.joined(separator: "\n")
+                + "\n将包含协作室历史上下文、本次指令和本次附件内容。"
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "发送")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+        }
         if overrideText == nil {
             collabDrafts[roomId] = ""
             collabPendingAttachments[roomId] = []
@@ -327,12 +345,17 @@ extension AppModel {
             ? "请查看并分析附带的文件内容，给出你的观点和建议。"
             : parsed.cleanedPrompt
 
+        let run = UUID()
+        roomRuns[roomId] = run
         let task = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.roomRuns[roomId] == run else { return }
             defer {
-                self.collabRunningTasks.removeValue(forKey: roomId)
-                self.collabRunningAgents.removeValue(forKey: roomId)
-                self.persistCollabRooms()
+                if self.roomRuns[roomId] == run {
+                    self.roomRuns[roomId] = nil
+                    self.collabRunningTasks.removeValue(forKey: roomId)
+                    self.collabRunningAgents.removeValue(forKey: roomId)
+                    self.persistCollabRooms()
+                }
             }
 
             if dispatchMode == .parallel && targets.count > 1 {
@@ -393,6 +416,7 @@ extension AppModel {
         permissionMode: PermissionMode
     ) async {
         guard let roomIdx = collabRooms.firstIndex(where: { $0.id == roomId }) else { return }
+        guard !Task.isCancelled, let run = roomRuns[roomId] else { return }
         let roomSnapshot = collabRooms[roomIdx]
         let participants = roomParticipants(for: roomSnapshot)
 
@@ -423,15 +447,17 @@ extension AppModel {
         collabRunningAgents[roomId, default: []].insert(profile.id)
 
         defer {
-            collabRunningAgents[roomId]?.remove(profile.id)
-            if let rIdx = collabRooms.firstIndex(where: { $0.id == roomId }),
-               let mIdx = collabRooms[rIdx].messages.firstIndex(where: { $0.id == replyMsgId }) {
-                collabRooms[rIdx].messages[mIdx].status = ""
-                let completedCount = collabRooms[rIdx].messages.filter { !$0.isStreaming && !$0.text.isEmpty }.count
-                collabRooms[rIdx].lastSeenMessageIndex[profile.id] = completedCount
-                collabRooms[rIdx].updatedAt = Date()
+            if roomRuns[roomId] == run {
+                collabRunningAgents[roomId]?.remove(profile.id)
+                if let rIdx = collabRooms.firstIndex(where: { $0.id == roomId }),
+                   let mIdx = collabRooms[rIdx].messages.firstIndex(where: { $0.id == replyMsgId }) {
+                    collabRooms[rIdx].messages[mIdx].status = ""
+                    let completedCount = collabRooms[rIdx].messages.filter { !$0.isStreaming && !$0.text.isEmpty }.count
+                    collabRooms[rIdx].lastSeenMessageIndex[profile.id] = completedCount
+                    collabRooms[rIdx].updatedAt = Date()
+                }
+                persistCollabRooms()
             }
-            persistCollabRooms()
         }
 
         do {
@@ -476,6 +502,7 @@ extension AppModel {
             }
 
             func executeAttempt(sessionId: String?, dataDir: AgyDataDir, promptText: String) async throws -> ProviderTurnResult {
+                try Task.checkCancellation()
                 let turnReq = ProviderTurnRequest(
                     profile: profile,
                     host: roomSnapshot.host,
@@ -493,6 +520,7 @@ extension AppModel {
                     turnReq,
                     onEvent: { [weak self] event in
                         Task { @MainActor [weak self] in
+                            guard self?.roomRuns[roomId] == run else { return }
                             self?.applyCollabStreamEvent(event, roomId: roomId, messageId: replyMsgId, profileId: profile.id, agyDataDir: dataDir)
                         }
                     },
@@ -509,6 +537,7 @@ extension AppModel {
             do {
                 result = try await executeAttempt(sessionId: existingSessionId, dataDir: resolvedDataDir, promptText: initialPrompt)
             } catch {
+                guard roomRuns[roomId] == run else { return }
                 // Self-heal stale or cross-dataDir session IDs (e.g. `Session not found [code=-32002]`
                 // after switching Antigravity data source or deleting a session file) by starting a fresh
                 // session preloaded with the room's shared transcript window.
@@ -542,6 +571,7 @@ extension AppModel {
                 result = try await executeAttempt(sessionId: nil, dataDir: freshDir, promptText: freshPrompt)
             }
 
+            guard roomRuns[roomId] == run else { return }
             if let sid = result.sessionId, !sid.isEmpty,
                let rIdx = collabRooms.firstIndex(where: { $0.id == roomId }) {
                 collabRooms[rIdx].agentSessionIds[profile.id] = sid
@@ -550,6 +580,7 @@ extension AppModel {
                 }
             }
         } catch {
+            guard roomRuns[roomId] == run else { return }
             if let rIdx = collabRooms.firstIndex(where: { $0.id == roomId }),
                let mIdx = collabRooms[rIdx].messages.firstIndex(where: { $0.id == replyMsgId }) {
                 collabRooms[rIdx].messages[mIdx].error = error.localizedDescription

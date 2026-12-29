@@ -78,7 +78,7 @@ struct TodosSidebarContent: View {
                     HStack(spacing: 6) {
                         Image(systemName: "archivebox")
                             .font(.system(size: 11.5))
-                        Text("导出工作区 ZIP 备份…")
+                        Text("导出笔记、图片和待办 ZIP 备份…")
                             .font(.system(size: 12, weight: .medium))
                         Spacer()
                         Text("⇧⌘B")

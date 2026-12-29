@@ -42,7 +42,8 @@ private struct RemoteAppleNoteListEntry: Decodable, Sendable {
 final class AppleNotesSync {
     static let dedicatedFolderName = "OrbitDesk"
 
-    var isBusy: Bool = false
+    private var operations = 0
+    var isBusy: Bool { operations > 0 || !syncingNotePaths.isEmpty }
     var syncingNotePaths: Set<String> = []
     var lastStatus: String = ""
     var showImportSheet: Bool = false
@@ -58,6 +59,11 @@ final class AppleNotesSync {
     }
 
     /// Schedules a debounced push/sync when the user saves edits to an already-linked note.
+    func cancelPending() {
+        for task in pendingSaveTasks.values { task.cancel() }
+        pendingSaveTasks.removeAll()
+    }
+
     func scheduleSyncIfLinked(for note: NoteItem, model: AppModel) {
         guard note.isLinkedToAppleNotes else { return }
         let path = note.relativePath
@@ -65,6 +71,7 @@ final class AppleNotesSync {
         pendingSaveTasks[path] = Task { [weak self, weak model] in
             try? await Task.sleep(for: .milliseconds(700))
             guard !Task.isCancelled, let self, let model else { return }
+            self.pendingSaveTasks[path] = nil
             guard let latest = model.notes.first(where: { $0.relativePath == path }),
                   latest.isLinkedToAppleNotes else { return }
             await self.syncNote(latest, model: model, quietSuccess: true)
@@ -78,12 +85,12 @@ final class AppleNotesSync {
             return
         }
         let path = note.relativePath
-        syncingNotePaths.insert(path)
-        isBusy = true
-        defer {
-            syncingNotePaths.remove(path)
-            isBusy = !syncingNotePaths.isEmpty
+        guard !model.loadingWorkbench, model.notes.contains(note) else { return }
+        guard syncingNotePaths.insert(path).inserted else {
+            scheduleSyncIfLinked(for: note, model: model)
+            return
         }
+        defer { syncingNotePaths.remove(path) }
 
         do {
             let html = AppleNotesCodec.markdownToAppleNotesHTML(
@@ -92,6 +99,10 @@ final class AppleNotesSync {
                 assetBaseDirectory: model.preferences.workspaceDirectory
             )
             let created = try await Self.createAppleNote(folderName: Self.dedicatedFolderName, htmlBody: html)
+            guard !Task.isCancelled, model.notes.contains(note) else {
+                model.globalError = "关联期间笔记已改变，请检查备忘录中生成的副本。"
+                return
+            }
             guard let newId = created.id, !newId.isEmpty else {
                 throw CoreError("Apple 备忘录未返回新笔记 ID。")
             }
@@ -124,39 +135,20 @@ final class AppleNotesSync {
     func syncNote(_ note: NoteItem, model: AppModel, quietSuccess: Bool = false) async {
         guard let appleId = note.appleNoteId, !appleId.isEmpty else { return }
         let path = note.relativePath
-        syncingNotePaths.insert(path)
-        isBusy = true
-        defer {
-            syncingNotePaths.remove(path)
-            isBusy = !syncingNotePaths.isEmpty
+        guard !model.loadingWorkbench, model.notes.contains(note) else { return }
+        guard syncingNotePaths.insert(path).inserted else {
+            scheduleSyncIfLinked(for: note, model: model)
+            return
         }
+        defer { syncingNotePaths.remove(path) }
 
         do {
             let currentLocal = model.notes.first(where: { $0.relativePath == path }) ?? note
             let remote = try await Self.fetchAppleNote(id: appleId)
 
+            guard !Task.isCancelled, model.unsavedNotePath != path, model.notes.contains(currentLocal) else { return }
             if !remote.found {
-                // Remote note was removed in Apple Notes -> recreate safely in OrbitDesk folder so local content is preserved
-                let html = AppleNotesCodec.markdownToAppleNotesHTML(
-                    title: currentLocal.title,
-                    body: currentLocal.body,
-                    assetBaseDirectory: model.preferences.workspaceDirectory
-                )
-                let recreated = try await Self.createAppleNote(folderName: Self.dedicatedFolderName, htmlBody: html)
-                guard let newId = recreated.id, !newId.isEmpty else {
-                    throw CoreError("无法在 Apple 备忘录中重建已删除的关联笔记。")
-                }
-                let syncedDate = recreated.modifiedMs.map { Date(timeIntervalSince1970: $0 / 1000.0) } ?? Date()
-                var updated = currentLocal
-                updated.appleNoteId = newId
-                updated.appleNoteSyncedAt = syncedDate
-                updated.updatedAt = syncedDate
-                model.persistSyncedNote(updated)
-                lastStatus = "原备忘录已不存在，已重新同步到「\(Self.dedicatedFolderName)」"
-                if !quietSuccess {
-                    model.statusBanner = lastStatus
-                }
-                return
+                throw CoreError("关联的备忘录已不存在，已暂停同步。可取消关联后重新关联。")
             }
 
             if remote.locked == true {
@@ -195,6 +187,7 @@ final class AppleNotesSync {
                     assetBaseDirectory: model.preferences.workspaceDirectory
                 )
                 let res = try await Self.updateAppleNote(id: appleId, htmlBody: html)
+                guard !Task.isCancelled, model.unsavedNotePath != path, model.notes.contains(currentLocal) else { return }
                 if res.locked == true {
                     throw CoreError("备忘录已加密上锁，无法写入更新。")
                 }
@@ -231,6 +224,7 @@ final class AppleNotesSync {
                     assetBaseDirectory: model.preferences.workspaceDirectory
                 )
                 let res = try await Self.updateAppleNote(id: appleId, htmlBody: html)
+                guard !Task.isCancelled, model.unsavedNotePath != path, model.notes.contains(currentLocal) else { return }
                 let syncedDate = res.modifiedMs.map { Date(timeIntervalSince1970: $0 / 1000.0) } ?? Date()
                 var updated = currentLocal
                 updated.appleNoteSyncedAt = syncedDate
@@ -262,13 +256,14 @@ final class AppleNotesSync {
 
     /// Syncs every note that the user explicitly linked to Apple Notes (skips all standalone local notes).
     func syncAllLinkedNotes(model: AppModel) async {
+        guard !model.loadingWorkbench else { return }
         let linked = model.notes.filter(\.isLinkedToAppleNotes)
         guard !linked.isEmpty else {
             model.statusBanner = "当前没有已关联 Apple 备忘录的笔记"
             return
         }
-        isBusy = true
-        defer { isBusy = false }
+        operations += 1
+        defer { operations -= 1 }
 
         var count = 0
         for note in linked {
@@ -290,8 +285,9 @@ final class AppleNotesSync {
     /// Imports an Apple Note into OrbitDesk either as a two-way synced note (`keepSynced: true`)
     /// or as a standalone local OrbitDesk copy (`keepSynced: false`).
     func importAppleNote(_ summary: RemoteAppleNoteSummary, keepSynced: Bool, model: AppModel) async {
-        isBusy = true
-        defer { isBusy = false }
+        guard !model.loadingWorkbench else { return }
+        operations += 1
+        defer { operations -= 1 }
         do {
             // If already linked locally, jump straight to it and sync!
             if keepSynced, let existing = model.notes.first(where: { $0.appleNoteId == summary.id }) {
@@ -532,15 +528,7 @@ final class AppleNotesSync {
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             proc.arguments = ["-l", "JavaScript", "-e", script] + args
 
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            proc.standardOutput = outPipe
-            proc.standardError = errPipe
-
-            try proc.run()
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
+            let (outData, errData) = try BoundedProcess().run(proc, timeout: 90)
 
             guard proc.terminationStatus == 0 else {
                 let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

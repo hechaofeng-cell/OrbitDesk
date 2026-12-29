@@ -44,7 +44,7 @@ import SwiftUI
     }
 
     func schedule() {
-        guard enabled else { return }
+        guard enabled, model?.loadingWorkbench == false else { return }
         if busy { repeatRequested = true; return }
         pending?.cancel()
         pending = Task {
@@ -56,7 +56,7 @@ import SwiftUI
     func sync(authorize: Bool = false) async {
         guard let model, ready, !busy, enabled || authorize else { return }
         let path = directory
-        guard path == model.preferences.workspaceDirectory else { return }
+        guard !model.loadingWorkbench, path == model.preferences.workspaceDirectory else { return }
         busy = true
         defer {
             busy = false

@@ -36,7 +36,7 @@ struct NotesSidebarContent: View {
                     .macHover(cornerRadius: 7)
                     .pointingHandCursor()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SidebarPressStyle())
 
                 // Apple Notes opt-in import & linked-notes sync bar
                 HStack(spacing: 6) {
@@ -57,7 +57,7 @@ struct NotesSidebarContent: View {
                         .macHover(cornerRadius: 6)
                         .pointingHandCursor()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SidebarPressStyle())
                     .help("从 Apple 备忘录导入笔记（可选保持双向同步或存为独立本地笔记）")
 
                     if linkedCount > 0 {
@@ -65,14 +65,17 @@ struct NotesSidebarContent: View {
                             Task { await appleNotes.syncAllLinkedNotes(model: model) }
                         } label: {
                             HStack(spacing: 4) {
-                                if appleNotes.isBusy {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                        .scaleEffect(0.75)
-                                } else {
-                                    Image(systemName: "arrow.triangle.2.circlepath")
-                                        .font(.system(size: 10.5, weight: .medium))
+                                Group {
+                                    if appleNotes.isBusy {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .scaleEffect(0.75)
+                                    } else {
+                                        Image(systemName: "arrow.triangle.2.circlepath")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                    }
                                 }
+                                .frame(width: 14, height: 14)
                                 Text("同步 \(linkedCount)")
                                     .font(.system(size: 11, weight: .medium))
                             }
@@ -82,7 +85,7 @@ struct NotesSidebarContent: View {
                             .background(MacTheme.editAmber.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                             .pointingHandCursor()
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SidebarPressStyle())
                         .disabled(appleNotes.isBusy)
                         .help("与 Apple 备忘录双向同步全部 \(linkedCount) 篇已关联笔记")
                     }
@@ -300,7 +303,7 @@ struct NotesDetailView: View {
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 20, weight: .semibold))
                                 .foregroundStyle(MacTheme.textPrimary)
-                                .onChange(of: draftTitle) { _, _ in isDirty = true }
+                                .onChange(of: draftTitle) { _, value in if value != note.title { isDirty = true } }
 
                             Spacer()
 
@@ -369,7 +372,7 @@ struct NotesDetailView: View {
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 12))
                                 .foregroundStyle(MacTheme.textSecondary)
-                                .onChange(of: draftTagsText) { _, _ in isDirty = true }
+                                .onChange(of: draftTagsText) { _, value in if value != note.tags.joined(separator: ", ") { isDirty = true } }
 
                             Spacer()
 
@@ -523,6 +526,10 @@ struct NotesDetailView: View {
                 }
             }
             .onAppear { syncDraft(from: note) }
+            .onChange(of: isDirty) { _, dirty in
+                model.unsavedNotePath = dirty ? loadedPath : nil
+            }
+            .onDisappear { model.unsavedNotePath = nil }
             .onChange(of: note.relativePath) { _, _ in
                 syncDraft(from: note)
             }
@@ -803,8 +810,7 @@ struct NotesDetailView: View {
     private func saveCurrentNote(_ base: NoteItem) {
         guard loadedPath == base.relativePath else { return }
         let updated = currentDraftNote(from: base)
-        model.saveNote(updated)
-        isDirty = false
+        if model.saveNote(updated) { isDirty = false }
     }
 
     private func rewriteWikiLinksForMarkdown(_ text: String) -> String {

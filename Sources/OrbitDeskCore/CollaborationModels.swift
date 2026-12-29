@@ -374,11 +374,36 @@ public final class CollabRoomStore: @unchecked Sendable {
     }
 
     public func loadAll() -> [CollabRoom] {
-        guard let data = try? Data(contentsOf: fileURL) else { return [] }
+        let primary = Self.decodeFile(at: fileURL)
+        let pendingURL = fileURL.appendingPathExtension("pending-restore")
+        if let pending = Self.decodeFile(at: pendingURL), !pending.isEmpty {
+            let existingNonEmpty = (primary ?? []).filter { !$0.messages.isEmpty }
+            let pendingIds = Set(pending.map(\.id))
+            let merged = pending + existingNonEmpty.filter { !pendingIds.contains($0.id) }
+            Self.writeToDisk(merged, url: fileURL)
+            try? FileManager.default.removeItem(at: pendingURL)
+            return merged
+        }
+        if let primary {
+            return primary
+        }
+        let backupURL = Self.backupURL(for: fileURL)
+        if let backupRooms = Self.decodeFile(at: backupURL) {
+            return backupRooms
+        }
+        return []
+    }
+
+    private static func backupURL(for url: URL) -> URL {
+        url.appendingPathExtension("bak")
+    }
+
+    private static func decodeFile(at url: URL) -> [CollabRoom]? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let env = try? decoder.decode(DiskEnvelope.self, from: data), env.version == 1 else {
-            return []
+            return nil
         }
         // Clear any transient streaming statuses left over from a crash
         return env.rooms.map { room in
@@ -408,8 +433,29 @@ public final class CollabRoomStore: @unchecked Sendable {
 
     private static func writeToDisk(_ rooms: [CollabRoom], url: URL) {
         let fm = FileManager.default
+        // Never clobber an existing room file with an empty array (e.g. shutdown before bootstrap load).
+        if rooms.isEmpty, fm.fileExists(atPath: url.path) {
+            return
+        }
         let dir = url.deletingLastPathComponent()
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        // Preserve the last non-empty message history in a sidecar `.bak` before replacing.
+        if let existing = decodeFile(at: url), existing.contains(where: { !$0.messages.isEmpty }) {
+            let bak = backupURL(for: url)
+            let bakTmp = dir.appendingPathComponent(".\(bak.lastPathComponent).\(UUID().uuidString).tmp")
+            if let existingData = try? Data(contentsOf: url) {
+                do {
+                    try existingData.write(to: bakTmp, options: .atomic)
+                    if fm.fileExists(atPath: bak.path) {
+                        _ = try fm.replaceItemAt(bak, withItemAt: bakTmp)
+                    } else {
+                        try fm.moveItem(at: bakTmp, to: bak)
+                    }
+                } catch {
+                    try? fm.removeItem(at: bakTmp)
+                }
+            }
+        }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(DiskEnvelope(rooms: rooms)) else { return }

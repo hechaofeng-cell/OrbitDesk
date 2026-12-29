@@ -310,7 +310,7 @@ struct CommandPaletteOverlay: View {
 
         list.append(CommandPaletteItem(
             id: "act-zip-backup", category: "备份", icon: "archivebox", iconColor: Color(nsColor: .systemTeal),
-            title: "导出工作区全量 ZIP 备份…", subtitle: model.preferences.workspaceDirectory.abbreviatedHomePath, shortcut: "⇧⌘B"
+            title: "导出笔记、图片和待办 ZIP 备份…", subtitle: model.preferences.workspaceDirectory.abbreviatedHomePath, shortcut: "⇧⌘B"
         ) {
             model.exportWorkspaceZipBackup()
         })

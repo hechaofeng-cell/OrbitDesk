@@ -55,7 +55,8 @@ public enum ProjectFileService {
     v=$(file_version) || exit 3
     if [ "$v" = "$previous" ]; then printf 'DS_PREVIEW_SAME\\0'; exit 0; fi
     printf 'DS_PREVIEW_DATA\\0%s\\0' "$v"
-    cat "$target"
+    [ "$(wc -c < "$target")" -le 67108864 ] || exit 7
+    head -c 67108865 "$target"
     """
 
     public static let saveScript = remoteHeader + """
@@ -188,7 +189,11 @@ public enum ProjectFileService {
         guard mode == S_IFREG else {
             throw CoreError("只支持预览普通文件。")
         }
-        let data = try Data(contentsOf: URL(fileURLWithPath: file))
+        guard st.st_size <= 64 * 1024 * 1024 else { throw CoreError("预览文件超过 64 MB。") }
+        let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: file))
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: 64 * 1024 * 1024 + 1) ?? Data()
+        guard data.count <= 64 * 1024 * 1024 else { throw CoreError("预览文件超过 64 MB。") }
         return decode(file: file, version: version, data: data)
     }
 
@@ -353,7 +358,7 @@ public enum ProjectFileService {
                 let outPipe = Pipe()
                 proc.standardInput = inPipe
                 proc.standardOutput = outPipe
-                proc.standardError = Pipe()
+                proc.standardError = FileHandle.nullDevice
 
                 let timer = DispatchWorkItem { if proc.isRunning { proc.terminate() } }
                 DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: timer)
@@ -376,6 +381,10 @@ public enum ProjectFileService {
                     timer.cancel()
 
                     let code = proc.terminationStatus
+                    if code == 7 {
+                        continuation.resume(throwing: CoreError("预览文件超过 64 MB。"))
+                        return
+                    }
                     if code == 5 {
                         continuation.resume(throwing: CoreError(conflictMessage))
                         return

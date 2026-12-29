@@ -6,74 +6,19 @@ import SwiftUI
 
 struct MainWorkspaceView: View {
     @Environment(AppModel.self) private var model
+    @State private var presented = false
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     var body: some View {
         @Bindable var model = model
-        let ws = model.currentWorkspace
-        let chat = ws.currentChat
-
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView()
+                .workspaceEntrance(after: 0)
                 .navigationSplitViewColumnWidth(min: 246, ideal: 276, max: 360)
         } detail: {
             ZStack(alignment: .top) {
-                switch model.activeMode {
-                case .agent:
-                    if chat.inspectorOpen {
-                        if chat.inspectorExpanded {
-                            InspectorView(host: model.target.host, chat: chat)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else {
-                            HSplitView {
-                                ConversationView(workspace: ws, chat: chat)
-                                    .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
-
-                                InspectorView(host: model.target.host, chat: chat)
-                                    .frame(minWidth: 380, idealWidth: max(model.preferences.inspectorWidth, 540), maxWidth: .infinity, maxHeight: .infinity)
-                            }
-                        }
-                    } else {
-                        ConversationView(workspace: ws, chat: chat)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                case .collab:
-                    if let room = model.selectedCollabRoom {
-                        let roomInspector = model.collabInspectorChat(for: room)
-                        if roomInspector.inspectorOpen {
-                            if roomInspector.inspectorExpanded {
-                                InspectorView(host: room.host, chat: roomInspector)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            } else {
-                                HSplitView {
-                                    CollaborationRoomView(room: room)
-                                        .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
-
-                                    InspectorView(host: room.host, chat: roomInspector)
-                                        .frame(minWidth: 380, idealWidth: max(model.preferences.inspectorWidth, 540), maxWidth: .infinity, maxHeight: .infinity)
-                                }
-                            }
-                        } else {
-                            CollaborationRoomView(room: room)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        }
-                    } else {
-                        VStack(spacing: 12) {
-                            Text("还没有协作室")
-                                .font(.system(size: 16, weight: .semibold))
-                            Button("新建多智能体协作室") {
-                                _ = model.createCollabRoom()
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                case .notes:
-                    NotesDetailView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                case .todos:
-                    TodosDetailView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                WorkspacePages { mode in
+                    WorkspaceDetail(mode: mode)
                 }
 
                 if !model.globalError.isEmpty {
@@ -107,123 +52,12 @@ struct MainWorkspaceView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
+            .workspaceEntrance(after: 0.045)
             .background(MacTheme.canvasBackground)
             .toolbar {
                 // Codex-style clean leading workspace title & path breadcrumb
                 ToolbarItem(placement: .navigation) {
-                    if model.activeMode == .agent {
-                        let localMissing = !model.target.isRemote && !chat.cwd.isEmpty && !FileManager.default.fileExists(atPath: chat.cwd)
-                        VStack(alignment: .leading, spacing: 1) {
-                            HStack(spacing: 6) {
-                                Text(chat.title)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundStyle(MacTheme.textPrimary)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-
-                                if model.target.isRemote {
-                                    HStack(spacing: 4) {
-                                        Circle()
-                                            .fill(model.currentRemoteInfo != nil ? MacTheme.connectedGreen : MacTheme.dangerRed)
-                                            .frame(width: 6, height: 6)
-                                        Text(model.target.host)
-                                            .font(.system(size: 11, weight: .medium))
-                                    }
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(MacTheme.subtleFill, in: Capsule())
-                                }
-                            }
-
-                            Button {
-                                if !model.target.isRemote && !chat.cwd.isEmpty {
-                                    model.revealProjectOrAncestor(cwd: chat.cwd)
-                                } else if !chat.cwd.isEmpty {
-                                    model.openFileInInspector(".")
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    if localMissing {
-                                        Image(systemName: "exclamationmark.triangle.fill")
-                                            .font(.system(size: 9.5))
-                                            .foregroundStyle(MacTheme.editAmber)
-                                    }
-                                    Text(chat.cwd.isEmpty ? "未选择项目" : chat.cwd.abbreviatedHomePath)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(localMissing ? MacTheme.editAmber : MacTheme.textSecondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            .pointingHandCursor(!chat.cwd.isEmpty)
-                            .help(chat.cwd.isEmpty ? "" : "\(chat.cwd)\n点按定位或查看项目目录")
-                        }
-                        .frame(maxWidth: 420, alignment: .leading)
-                    } else if model.activeMode == .collab, let room = model.selectedCollabRoom {
-                        VStack(alignment: .leading, spacing: 1) {
-                            HStack(spacing: 6) {
-                                Text(room.title)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundStyle(MacTheme.textPrimary)
-                                    .lineLimit(1)
-                                Text("\(model.roomParticipants(for: room).count) 位智能体")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(Color.accentColor)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(Color.accentColor.opacity(0.10), in: Capsule())
-                                if room.isRemote {
-                                    Text("SSH · \(room.host)")
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundStyle(MacTheme.connectedGreen)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1.5)
-                                        .background(MacTheme.connectedGreen.opacity(0.12), in: Capsule())
-                                }
-                            }
-                            Button {
-                                if room.isRemote {
-                                    if model.connections[room.host] != nil {
-                                        model.collabRemoteFolderHost = room.host
-                                    } else {
-                                        model.refreshConfiguredHosts()
-                                        model.showRemoteSheet = true
-                                    }
-                                } else if !room.cwd.isEmpty {
-                                    model.revealProjectOrAncestor(cwd: room.cwd)
-                                } else {
-                                    model.chooseCollabProject(for: room.id)
-                                }
-                            } label: {
-                                Text(room.cwd.isEmpty ? "未选择项目" : room.cwd.abbreviatedHomePath)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(MacTheme.textSecondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            .buttonStyle(.plain)
-                            .pointingHandCursor()
-                            .help(room.isRemote ? "点按浏览或更换 \(room.host) 上的远端项目目录" : room.cwd)
-                        }
-                        .frame(maxWidth: 440, alignment: .leading)
-                    } else if model.activeMode == .notes {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("知识笔记")
-                                .font(.system(size: 13.5, weight: .semibold))
-                            Text(model.preferences.workspaceDirectory.abbreviatedHomePath + "/notes")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(MacTheme.textSecondary)
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("待办清单")
-                                .font(.system(size: 13.5, weight: .semibold))
-                            Text("已完成 \(model.todos.filter(\.completed).count) / \(model.todos.count)")
-                                .font(.system(size: 11))
-                                .foregroundStyle(MacTheme.textSecondary)
-                        }
-                    }
+                    WorkspaceTitle().environment(model)
                 }
 
                 // Flexible spacer keeps action buttons cleanly pinned to the far trailing edge of the macOS toolbar
@@ -250,66 +84,16 @@ struct MainWorkspaceView: View {
                     .pointingHandCursor()
                     .help("打开全局命令面板 (⌘K)")
 
-                    if model.activeMode == .agent {
-                        if let threadId = chat.threadId {
-                            Button {
-                                let summary = ThreadSummary(id: threadId, title: chat.title, cwd: chat.cwd, updatedMs: 0, model: chat.model)
-                                model.openThread(summary, reload: true)
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            .disabled(chat.isBusy)
-                            .pointingHandCursor(!chat.isBusy)
-                            .help("重新读取会话")
-
-                            if model.target.agent == .codex && !ws.showArchived && !model.isCurrentTargetOffline {
-                                Button {
-                                    let summary = ThreadSummary(id: threadId, title: chat.title, cwd: chat.cwd, updatedMs: 0, model: chat.model)
-                                    model.openThread(summary, fork: true)
-                                } label: {
-                                    Label("分支", systemImage: "arrow.triangle.branch")
-                                }
-                                .disabled(chat.isBusy)
-                                .pointingHandCursor(!chat.isBusy)
-                                .help("从当前对话创建分支")
-                            }
-                        }
-
-                        Button {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                model.toggleInspector()
-                            }
-                        } label: {
-                            Label("目录与文件", systemImage: "sidebar.right")
-                                .symbolVariant(chat.inspectorOpen ? .fill : .none)
-                        }
-                        .disabled(chat.cwd.isEmpty)
-                        .pointingHandCursor(!chat.cwd.isEmpty)
-                        .help("显示或隐藏项目目录树与文档预览 (⌘⇧E)")
-                    } else if model.activeMode == .collab, let room = model.selectedCollabRoom {
-                        let roomInspector = model.collabInspectorChat(for: room)
-                        Button {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                model.toggleInspector()
-                            }
-                        } label: {
-                            Label("目录与文件", systemImage: "sidebar.right")
-                                .symbolVariant(roomInspector.inspectorOpen ? .fill : .none)
-                        }
-                        .disabled(room.cwd.isEmpty)
-                        .pointingHandCursor(!room.cwd.isEmpty)
-                        .help("显示或隐藏协作室共享的项目文件检查器 (⌘⇧E)")
-                    } else {
-                        Button {
-                            model.exportWorkspaceZipBackup()
-                        } label: {
-                            Label("ZIP 备份", systemImage: "archivebox")
-                        }
-                        .pointingHandCursor()
-                        .help("导出工作区全量 ZIP 备份 (⇧⌘B)")
-                    }
+                    WorkspaceActions().environment(model)
                 }
             }
+        }
+        .environment(\.workspacePresented, presented)
+        .task {
+            // Commit initial layout before revealing content. Never wait for SSH or the model list.
+            guard !presented else { return }
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+            presented = true
         }
         .overlay {
             if model.showCommandPalette {
@@ -330,7 +114,7 @@ struct MainWorkspaceView: View {
         }
         .sheet(isPresented: $model.showRemoteFoldersSheet) {
             if let info = model.currentRemoteInfo {
-                RemoteFolderSheet(info: info, startPath: chat.cwd.isEmpty ? info.home : chat.cwd) { chosen in
+                RemoteFolderSheet(info: info, startPath: model.currentWorkspace.currentChat.cwd.isEmpty ? info.home : model.currentWorkspace.currentChat.cwd) { chosen in
                     model.showRemoteFoldersSheet = false
                     model.startNewChat(in: chosen)
                 }
@@ -352,5 +136,370 @@ struct MainWorkspaceView: View {
                 .environment(model)
             }
         }
+    }
+}
+
+private struct WorkspacePresentedKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+private extension EnvironmentValues {
+    var workspacePresented: Bool {
+        get { self[WorkspacePresentedKey.self] }
+        set { self[WorkspacePresentedKey.self] = newValue }
+    }
+}
+
+private struct WorkspaceEntrance: ViewModifier {
+    @Environment(\.workspacePresented) private var presented
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let delay: Double
+    let lift: CGFloat
+
+    func body(content: Content) -> some View {
+        let visible = presented || reduceMotion
+        content
+            .opacity(visible ? 1 : 0)
+            .offset(y: visible ? 0 : lift)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.22).delay(delay), value: presented)
+    }
+}
+
+extension View {
+    func workspaceEntrance(after delay: Double, lift: CGFloat = 0) -> some View {
+        modifier(WorkspaceEntrance(delay: delay, lift: lift))
+    }
+}
+
+private struct WorkbenchLoadingView: View {
+    @State private var showProgress = false
+
+    var body: some View {
+        ZStack {
+            if showProgress { ProgressView("正在读取本地数据…") }
+        }
+        .task {
+            // Fast local reads should never flash a progress indicator.
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            showProgress = true
+        }
+    }
+}
+
+private struct WorkspaceDetail: View {
+    @Environment(AppModel.self) private var model
+    let mode: WorkspaceMode
+
+    var body: some View {
+        let ws = model.currentWorkspace
+        let chat = ws.currentChat
+        switch mode {
+        case .agent:
+            if chat.inspectorOpen && model.activeMode == .agent {
+                if chat.inspectorExpanded {
+                    InspectorView(host: model.target.host, chat: chat)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    HSplitView {
+                        ConversationView(workspace: ws, chat: chat)
+                            .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+
+                        InspectorView(host: model.target.host, chat: chat)
+                            .frame(minWidth: 380, idealWidth: max(model.preferences.inspectorWidth, 540), maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+            } else {
+                ConversationView(workspace: ws, chat: chat)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        case .collab:
+            if let room = model.selectedCollabRoom {
+                let roomInspector = model.collabInspectorChat(for: room)
+                if roomInspector.inspectorOpen && model.activeMode == .collab {
+                    if roomInspector.inspectorExpanded {
+                        InspectorView(host: room.host, chat: roomInspector)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        HSplitView {
+                            CollaborationRoomView(room: room)
+                                .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+
+                            InspectorView(host: room.host, chat: roomInspector)
+                                .frame(minWidth: 380, idealWidth: max(model.preferences.inspectorWidth, 540), maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    }
+                } else {
+                    CollaborationRoomView(room: room)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                VStack(spacing: 12) {
+                    Text("还没有协作室")
+                        .font(.system(size: 16, weight: .semibold))
+                    Button("新建多智能体协作室") {
+                        _ = model.createCollabRoom()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        case .notes, .todos:
+            if model.loadingWorkbench {
+                WorkbenchLoadingView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !model.workbenchReady {
+                Button("重新读取笔记与待办") { model.reloadWorkbenchData() }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if mode == .notes {
+                NotesDetailView().id(model.preferences.workspaceDirectory)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                TodosDetailView().id(model.preferences.workspaceDirectory)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+}
+
+/// One lazily mounted host per mode. Hide inactive pages at the AppKit boundary so
+/// switching does not invalidate the enabled state and layout of every row.
+struct WorkspacePages<Page: View>: View {
+    @Environment(AppModel.self) private var model
+    @ViewBuilder var page: (WorkspaceMode) -> Page
+
+    var body: some View {
+        PageContainer(selection: model.activeMode, page: page)
+    }
+}
+
+private struct PageContainer<Page: View>: NSViewRepresentable {
+    let selection: WorkspaceMode
+    @Environment(AppModel.self) private var model
+    @ViewBuilder var page: (WorkspaceMode) -> Page
+
+    final class Container: NSView {
+        var pages: [WorkspaceMode: NSView] = [:]
+        weak var current: NSView?
+    }
+
+    func makeNSView(context: Context) -> Container { Container(frame: .zero) }
+
+    func updateNSView(_ container: Container, context: Context) {
+        let next: NSView
+        if let existing = container.pages[selection] {
+            next = existing
+        } else {
+            let host = NSHostingView(rootView: page(selection).environment(model))
+            host.sizingOptions = []
+            host.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(host)
+            NSLayoutConstraint.activate([
+                host.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                host.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                host.topAnchor.constraint(equalTo: container.topAnchor),
+                host.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+            ])
+            container.pages[selection] = host
+            next = host
+        }
+        guard container.current !== next else { return }
+        if let previous = container.current {
+            if let responder = previous.window?.firstResponder as? NSView, responder.isDescendant(of: previous) {
+                previous.window?.makeFirstResponder(nil)
+            }
+            previous.isHidden = true
+        }
+        next.isHidden = false
+        container.current = next
+    }
+}
+
+private struct WorkspaceTitle: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let chat = model.currentWorkspace.currentChat
+        if model.activeMode == .agent {
+            let localMissing = !model.target.isRemote && !chat.cwd.isEmpty && !FileManager.default.fileExists(atPath: chat.cwd)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 6) {
+                    Text(chat.title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(MacTheme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if model.target.isRemote {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(model.currentRemoteInfo != nil ? MacTheme.connectedGreen : MacTheme.dangerRed)
+                                .frame(width: 6, height: 6)
+                            Text(model.target.host)
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(MacTheme.subtleFill, in: Capsule())
+                    }
+                }
+
+                Button {
+                    if !model.target.isRemote && !chat.cwd.isEmpty {
+                        model.revealProjectOrAncestor(cwd: chat.cwd)
+                    } else if !chat.cwd.isEmpty {
+                        model.openFileInInspector(".")
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if localMissing {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(MacTheme.editAmber)
+                        }
+                        Text(chat.cwd.isEmpty ? "未选择项目" : chat.cwd.abbreviatedHomePath)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(localMissing ? MacTheme.editAmber : MacTheme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                .buttonStyle(.plain)
+                .pointingHandCursor(!chat.cwd.isEmpty)
+                .help(chat.cwd.isEmpty ? "" : "\(chat.cwd)\n点按定位或查看项目目录")
+            }
+            .frame(maxWidth: 420, alignment: .leading)
+        } else if model.activeMode == .collab, let room = model.selectedCollabRoom {
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 6) {
+                    Text(room.title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(MacTheme.textPrimary)
+                        .lineLimit(1)
+                    Text("\(model.roomParticipants(for: room).count) 位智能体")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color.accentColor.opacity(0.10), in: Capsule())
+                    if room.isRemote {
+                        Text("SSH · \(room.host)")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(MacTheme.connectedGreen)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(MacTheme.connectedGreen.opacity(0.12), in: Capsule())
+                    }
+                }
+                Button {
+                    if room.isRemote {
+                        if model.connections[room.host] != nil {
+                            model.collabRemoteFolderHost = room.host
+                        } else {
+                            model.refreshConfiguredHosts()
+                            model.showRemoteSheet = true
+                        }
+                    } else if !room.cwd.isEmpty {
+                        model.revealProjectOrAncestor(cwd: room.cwd)
+                    } else {
+                        model.chooseCollabProject(for: room.id)
+                    }
+                } label: {
+                    Text(room.cwd.isEmpty ? "未选择项目" : room.cwd.abbreviatedHomePath)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(MacTheme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .buttonStyle(.plain)
+                .pointingHandCursor()
+                .help(room.isRemote ? "点按浏览或更换 \(room.host) 上的远端项目目录" : room.cwd)
+            }
+            .frame(maxWidth: 440, alignment: .leading)
+        } else if model.activeMode == .notes {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("知识笔记")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text(model.preferences.workspaceDirectory.abbreviatedHomePath + "/notes")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(MacTheme.textSecondary)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("待办清单")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text("已完成 \(model.todos.filter(\.completed).count) / \(model.todos.count)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(MacTheme.textSecondary)
+            }
+        }
+    }
+}
+
+private struct WorkspaceActions: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let ws = model.currentWorkspace
+        let chat = ws.currentChat
+        HStack(spacing: 8) {
+            if model.activeMode == .agent {
+                if let threadId = chat.threadId {
+                    Button {
+                        let summary = ThreadSummary(id: threadId, title: chat.title, cwd: chat.cwd, updatedMs: 0, model: chat.model)
+                        model.openThread(summary, reload: true)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(chat.isBusy)
+                    .pointingHandCursor(!chat.isBusy)
+                    .help("重新读取会话")
+
+                    if model.target.agent == .codex && !ws.showArchived && !model.isCurrentTargetOffline {
+                        Button {
+                            let summary = ThreadSummary(id: threadId, title: chat.title, cwd: chat.cwd, updatedMs: 0, model: chat.model)
+                            model.openThread(summary, fork: true)
+                        } label: {
+                            Label("分支", systemImage: "arrow.triangle.branch")
+                        }
+                        .disabled(chat.isBusy)
+                        .pointingHandCursor(!chat.isBusy)
+                        .help("从当前对话创建分支")
+                    }
+                }
+
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        model.toggleInspector()
+                    }
+                } label: {
+                    Label("目录与文件", systemImage: "sidebar.right")
+                        .symbolVariant(chat.inspectorOpen ? .fill : .none)
+                }
+                .disabled(chat.cwd.isEmpty)
+                .pointingHandCursor(!chat.cwd.isEmpty)
+                .help("显示或隐藏项目目录树与文档预览 (⌘⇧E)")
+            } else if model.activeMode == .collab, let room = model.selectedCollabRoom {
+                let roomInspector = model.collabInspectorChat(for: room)
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        model.toggleInspector()
+                    }
+                } label: {
+                    Label("目录与文件", systemImage: "sidebar.right")
+                        .symbolVariant(roomInspector.inspectorOpen ? .fill : .none)
+                }
+                .disabled(room.cwd.isEmpty)
+                .pointingHandCursor(!room.cwd.isEmpty)
+                .help("显示或隐藏协作室共享的项目文件检查器 (⌘⇧E)")
+            } else {
+                Button {
+                    model.exportWorkspaceZipBackup()
+                } label: {
+                    Label("ZIP 备份", systemImage: "archivebox")
+                }
+                .pointingHandCursor()
+                .help("导出笔记、图片和待办 ZIP 备份 (⇧⌘B)")
+            }
+        }
+        .labelStyle(.iconOnly)
     }
 }

@@ -84,6 +84,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>用于读取和保存你打开的文稿项目，或位于文稿中的笔记、图片和待办。</string>
   <key>NSRemindersFullAccessUsageDescription</key>
   <string>将待办与苹果提醒事项中的 OrbitDesk 专用清单双向同步。</string>
   <key>NSAppleEventsUsageDescription</key>

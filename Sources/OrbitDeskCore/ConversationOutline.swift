@@ -177,10 +177,18 @@ public enum ConversationOutlineBuilder {
         return "（空消息）"
     }
 
+    private static let todayFormat = timestampFormat("HH:mm")
+    private static let earlierFormat = timestampFormat("M/d HH:mm")
+
+    private static func timestampFormat(_ pattern: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = pattern
+        return formatter
+    }
+
     public static func defaultTimeText(_ date: Date) -> String {
-        let cal = Calendar.current
-        let f = DateFormatter()
-        f.dateFormat = cal.isDateInToday(date) ? "HH:mm" : "M/d HH:mm"
-        return f.string(from: date)
+        let formatter = Calendar.current.isDateInToday(date) ? todayFormat : earlierFormat
+        return formatter.string(from: date)
     }
 }

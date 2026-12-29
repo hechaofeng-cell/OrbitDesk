@@ -174,6 +174,8 @@ struct CollaborationRoomView: View {
     @State private var isFocused: Bool = false
     @State private var isDropTargeted: Bool = false
     @State private var activeTurnId: UUID?
+    @State private var outlineRoomID: UUID?
+    @State private var preparedTurns: [ConversationTurnPreview] = []
     @State private var highlightedTurnId: UUID?
 
     private var participants: [AgentProfile] {
@@ -269,13 +271,14 @@ struct CollaborationRoomView: View {
                 Divider().opacity(0.45)
             }
 
-            let collabTurns = ConversationOutlineBuilder.turns(from: room.messages)
+            let collabTurns = outlineRoomID == room.id ? preparedTurns : []
+            let hasRail = room.messages.lazy.filter { $0.senderType == .user }.prefix(2).count == 2
 
             GeometryReader { geo in
                 ScrollViewReader { proxy in
                     ZStack(alignment: .topLeading) {
                         ScrollView {
-                            VStack(alignment: .leading, spacing: 14) {
+                            LazyVStack(alignment: .leading, spacing: 14) {
                                 if room.messages.isEmpty {
                                     emptyState
                                         .frame(maxWidth: .infinity)
@@ -305,14 +308,14 @@ struct CollaborationRoomView: View {
                                     .id("collab-bottom")
                             }
                             .frame(maxWidth: 780, alignment: .leading)
-                            .padding(.leading, collabTurns.count >= 2 ? 38 : 28)
+                            .padding(.leading, hasRail ? 38 : 28)
                             .padding(.trailing, 26)
                             .padding(.top, 16)
                             .padding(.bottom, 16)
                             .frame(maxWidth: .infinity)
                         }
                         .onChange(of: room.messages.count) { _, _ in
-                            activeTurnId = ConversationOutlineBuilder.turns(from: room.messages).last?.id
+                            activeTurnId = room.messages.last(where: { $0.senderType == .user })?.id
                             withAnimation(.easeOut(duration: 0.15)) {
                                 proxy.scrollTo("collab-bottom", anchor: .bottom)
                             }
@@ -321,12 +324,12 @@ struct CollaborationRoomView: View {
                             proxy.scrollTo("collab-bottom", anchor: .bottom)
                         }
                         .onChange(of: room.id) { _, _ in
-                            activeTurnId = ConversationOutlineBuilder.turns(from: room.messages).last?.id
+                            activeTurnId = room.messages.last(where: { $0.senderType == .user })?.id
                             highlightedTurnId = nil
                             proxy.scrollTo("collab-bottom", anchor: .bottom)
                         }
 
-                        if collabTurns.count >= 2 {
+                        if hasRail && collabTurns.count >= 2 {
                             TurnTimelineRailView(
                                 turns: collabTurns,
                                 activeTurnId: activeTurnId,
@@ -350,6 +353,19 @@ struct CollaborationRoomView: View {
             }
 
             composerPanel
+                .task(id: OutlineInput(roomID: room.id, messages: room.messages)) {
+                    // Keep parsing and formatting off the first frame. Coalesce streaming edits.
+                    let input = room.messages
+                    if isBusy && outlineRoomID == room.id {
+                        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                    }
+                    let turns = await Task.detached(priority: .utility) {
+                        ConversationOutlineBuilder.turns(from: input)
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    preparedTurns = turns
+                    outlineRoomID = room.id
+                }
                 .frame(maxWidth: 820)
                 .padding(.horizontal, 20)
                 .padding(.bottom, 14)
@@ -1002,4 +1018,9 @@ private struct CollabMessageRow: View {
             .onHover { hovered = $0 }
         }
     }
+}
+
+private struct OutlineInput: Equatable {
+    let roomID: UUID
+    let messages: [CollabMessage]
 }

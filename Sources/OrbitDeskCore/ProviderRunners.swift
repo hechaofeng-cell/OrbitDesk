@@ -186,6 +186,10 @@ public struct OpenAICompatibleAdapter: AgentProviderAdapter {
             throw CoreError("无效的 API 地址：\(endpointStr)")
         }
 
+        guard let hostname = url.host?.lowercased(), url.user == nil, url.password == nil,
+              scheme == "https" || ["localhost", "127.0.0.1", "[::1]", "::1"].contains(hostname) else {
+            throw CoreError("非本机 API 必须使用 HTTPS，地址中不能含用户名或密码。")
+        }
         let model = (request.modelOverride?.isEmpty == false ? request.modelOverride : nil)
             ?? request.profile.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else {
@@ -201,7 +205,8 @@ public struct OpenAICompatibleAdapter: AgentProviderAdapter {
         let directKey = request.profile.apiKeyDirect.trimmingCharacters(in: .whitespacesAndNewlines)
         let envKeyName = request.profile.apiKeyEnvVar.trimmingCharacters(in: .whitespacesAndNewlines)
         let envKey = envKeyName.isEmpty ? "" : (ProcessInfo.processInfo.environment[envKeyName] ?? "")
-        let resolvedKey = !directKey.isEmpty ? directKey : envKey
+        let keychain = try request.profile.credentialID.map { try PluginCredentials.read($0, endpoint: request.profile.baseURL) }
+        let resolvedKey = keychain ?? (!directKey.isEmpty ? directKey : envKey)
         if !resolvedKey.isEmpty {
             urlReq.setValue("Bearer \(resolvedKey)", forHTTPHeaderField: "Authorization")
         }
@@ -223,7 +228,9 @@ public struct OpenAICompatibleAdapter: AgentProviderAdapter {
         urlReq.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         onEvent(.status("正在请求 \(model)"))
-        let (bytes, response) = try await URLSession.shared.bytes(for: urlReq)
+        let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (bytes, response) = try await session.bytes(for: urlReq)
         guard let http = response as? HTTPURLResponse else {
             throw CoreError("API 响应异常。")
         }
@@ -241,7 +248,10 @@ public struct OpenAICompatibleAdapter: AgentProviderAdapter {
         var fullText = ""
         var nonSSELines: [String] = []
 
+        var received = 0
         for try await rawLine in bytes.lines {
+            received += rawLine.utf8.count
+            guard received <= 16 * 1024 * 1024 else { throw CoreError("API 响应超过 16 MB。") }
             try Task.checkCancellation()
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
@@ -326,7 +336,11 @@ public struct GenericACPAdapter: AgentProviderAdapter {
         onEvent: @escaping @Sendable (ProviderStreamEvent) -> Void,
         onConfirm: @escaping @Sendable (String) async -> Bool
     ) async throws -> ProviderTurnResult {
-        var env = ProcessInfo.processInfo.environment
+        try Task.checkCancellation()
+        guard request.permissionMode == .fullAccess else {
+            throw CoreError("此插件无法强制只读或沙箱权限，仅允许在完全访问模式运行。")
+        }
+        var env = pluginEnvironment()
         env["PATH"] = SSHConfig.searchDirectories.joined(separator: ":")
 
         let cmd: SSHConfig.LaunchCommand
@@ -427,6 +441,10 @@ public struct CommandCLIAdapter: AgentProviderAdapter {
         onEvent: @escaping @Sendable (ProviderStreamEvent) -> Void,
         onConfirm: @escaping @Sendable (String) async -> Bool
     ) async throws -> ProviderTurnResult {
+        try Task.checkCancellation()
+        guard request.permissionMode == .fullAccess else {
+            throw CoreError("此插件无法强制只读或沙箱权限，仅允许在完全访问模式运行。")
+        }
         let composedPrompt = PromptAttachmentFormatter.composeTextPrompt(userMessage: request.prompt, attachments: request.attachments)
         var usedPromptPlaceholder = false
         let resolvedArgs = request.profile.arguments.map { arg -> String in
@@ -468,100 +486,31 @@ public struct CommandCLIAdapter: AgentProviderAdapter {
 
         onEvent(.status(isRemote ? "正在通过 SSH 运行 \(request.profile.name)" : "正在运行 \(request.profile.name)"))
 
-        final class ProcBox: @unchecked Sendable {
-            let lock = NSLock()
-            var process: Process?
-            var stdoutText = ""
-            var stderrText = ""
-            func setProcess(_ p: Process) { lock.lock(); process = p; lock.unlock() }
-            func terminate() { lock.lock(); let p = process; lock.unlock(); if p?.isRunning == true { p?.terminate() } }
-            func appendOut(_ s: String) { lock.lock(); stdoutText += s; lock.unlock() }
-            func appendErr(_ s: String) { lock.lock(); stderrText += s; lock.unlock() }
-            func snapshot() -> (String, String) { lock.lock(); defer { lock.unlock() }; return (stdoutText, stderrText) }
-        }
-        let box = ProcBox()
-
+        let runner = BoundedProcess()
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let proc = Process()
-                    proc.executableURL = URL(fileURLWithPath: launchExecutable)
-                    proc.arguments = launchArgs
-                    if !isRemote && !request.cwd.isEmpty && FileManager.default.fileExists(atPath: request.cwd) {
-                        proc.currentDirectoryURL = URL(fileURLWithPath: request.cwd)
-                    }
-                    var env = ProcessInfo.processInfo.environment
-                    env["PATH"] = SSHConfig.searchDirectories.joined(separator: ":")
-                    proc.environment = env
-
-                    let inPipe = Pipe()
-                    let outPipe = Pipe()
-                    let errPipe = Pipe()
-                    proc.standardInput = inPipe
-                    proc.standardOutput = outPipe
-                    proc.standardError = errPipe
-
-                    outPipe.fileHandleForReading.readabilityHandler = { handle in
-                        let data = handle.availableData
-                        if data.isEmpty {
-                            handle.readabilityHandler = nil
-                            return
-                        }
-                        if let text = String(data: data, encoding: .utf8), !text.isEmpty {
-                            box.appendOut(text)
-                            onEvent(.chunk(text))
-                        }
-                    }
-
-                    errPipe.fileHandleForReading.readabilityHandler = { handle in
-                        let data = handle.availableData
-                        if data.isEmpty {
-                            handle.readabilityHandler = nil
-                            return
-                        }
-                        if let text = String(data: data, encoding: .utf8), !text.isEmpty {
-                            box.appendErr(text)
-                        }
-                    }
-
-                    proc.terminationHandler = { finished in
-                        outPipe.fileHandleForReading.readabilityHandler = nil
-                        errPipe.fileHandleForReading.readabilityHandler = nil
-                        let trailingOut = outPipe.fileHandleForReading.readDataToEndOfFile()
-                        if let s = String(data: trailingOut, encoding: .utf8), !s.isEmpty {
-                            box.appendOut(s)
-                            onEvent(.chunk(s))
-                        }
-                        let trailingErr = errPipe.fileHandleForReading.readDataToEndOfFile()
-                        if let s = String(data: trailingErr, encoding: .utf8), !s.isEmpty {
-                            box.appendErr(s)
-                        }
-                        let (outText, errText) = box.snapshot()
-                        if finished.terminationStatus != 0 {
-                            let detail = errText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let msg = detail.isEmpty
-                                ? "\(request.profile.name) 退出异常（code=\(finished.terminationStatus)）"
-                                : "\(request.profile.name) 执行失败：\(String(detail.prefix(260)))"
-                            continuation.resume(throwing: CoreError(msg))
-                        } else {
-                            continuation.resume(returning: ProviderTurnResult(sessionId: nil, fullText: outText))
-                        }
-                    }
-
-                    box.setProcess(proc)
-                    do {
-                        try proc.run()
-                        if shouldWritePromptToStdin, let payload = (composedPrompt + "\n").data(using: .utf8) {
-                            inPipe.fileHandleForWriting.write(payload)
-                        }
-                        try? inPipe.fileHandleForWriting.close()
-                    } catch {
-                        continuation.resume(throwing: CoreError("无法启动 \(request.profile.name)：\(error.localizedDescription)"))
-                    }
+            let result = try await Task.detached {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: launchExecutable)
+                process.arguments = launchArgs
+                if !isRemote && !request.cwd.isEmpty {
+                    process.currentDirectoryURL = URL(fileURLWithPath: request.cwd)
                 }
-            }
+                var env = pluginEnvironment()
+                env["PATH"] = SSHConfig.searchDirectories.joined(separator: ":")
+                process.environment = env
+                let input = shouldWritePromptToStdin ? Data((composedPrompt + "\n").utf8) : Data()
+                let output = try runner.run(process, input: input, timeout: 600) { chunk in
+                    onEvent(.chunk(chunk))
+                }
+                guard process.terminationStatus == 0 else {
+                    throw CoreError("插件执行失败：\(String(decoding: output.err.prefix(512), as: UTF8.self))")
+                }
+                return ProviderTurnResult(sessionId: nil, fullText: String(decoding: output.out, as: UTF8.self))
+            }.value
+            try Task.checkCancellation()
+            return result
         } onCancel: {
-            box.terminate()
+            runner.cancel()
         }
     }
 }
@@ -582,4 +531,17 @@ private func resolveExecutable(_ raw: String) -> String? {
         }
     }
     return nil
+}
+
+private func pluginEnvironment() -> [String: String] {
+    let allowed = ["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "SHELL", "TERM"]
+    return ProcessInfo.processInfo.environment.filter { allowed.contains($0.key) }
+}
+
+private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
 }

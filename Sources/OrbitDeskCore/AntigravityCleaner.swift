@@ -95,40 +95,19 @@ public enum AntigravityCleaner {
         dataDir: AgyDataDir,
         initialFailures: [String: String]
     ) async -> BatchDeleteOutcome {
-        var deleted: [String] = []
-        var failures = initialFailures
-
-        if dataDir == .cli, let binary = SSHConfig.resolveLocalCLI(.agy) {
-            do {
-                try await runLocalCleanCLI(binary: binary, ids: ids)
-                deleted.append(contentsOf: ids)
-                return BatchDeleteOutcome(deletedIds: deleted, failures: failures)
-            } catch {
-                // Fallback to per-ID safe local file removal so a partial CLI error still cleans remaining IDs
-                // and preserves the exact CLI error if disk removal also fails.
-                let cliErr = error.localizedDescription
-                for id in ids {
-                    do {
-                        try removeLocalConversationFiles(id: id, dataDir: dataDir)
-                        deleted.append(id)
-                    } catch {
-                        failures[id] = "\(cliErr)；本地清理失败：\(error.localizedDescription)"
-                    }
-                }
-                return BatchDeleteOutcome(deletedIds: deleted, failures: failures)
-            }
+        guard dataDir == .cli, let binary = SSHConfig.resolveLocalCLI(.agy) else {
+            var failures = initialFailures
+            for id in ids { failures[id] = "请在 Antigravity 中删除，未直接修改数据库。" }
+            return BatchDeleteOutcome(deletedIds: [], failures: failures)
         }
-
-        // Desktop (`antigravity`) does not support `agy conversations clean --app-data-dir`.
-        for id in ids {
-            do {
-                try removeLocalConversationFiles(id: id, dataDir: dataDir)
-                deleted.append(id)
-            } catch {
-                failures[id] = error.localizedDescription
-            }
+        do {
+            try await runLocalCleanCLI(binary: binary, ids: ids)
+            return BatchDeleteOutcome(deletedIds: ids, failures: initialFailures)
+        } catch {
+            var failures = initialFailures
+            for id in ids { failures[id] = error.localizedDescription }
+            return BatchDeleteOutcome(deletedIds: [], failures: failures)
         }
-        return BatchDeleteOutcome(deletedIds: deleted, failures: failures)
     }
 
     private static func runLocalCleanCLI(binary: String, ids: [String]) async throws {
@@ -140,21 +119,8 @@ public enum AntigravityCleaner {
                 var env = ProcessInfo.processInfo.environment
                 env["PATH"] = SSHConfig.searchDirectories.joined(separator: ":")
                 proc.environment = env
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                proc.standardOutput = outPipe
-                proc.standardError = errPipe
-
-                let timer = DispatchWorkItem { if proc.isRunning { proc.terminate() } }
-                DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: timer)
-
                 do {
-                    try proc.run()
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    proc.waitUntilExit()
-                    timer.cancel()
-
+                    let (outData, errData) = try BoundedProcess().run(proc, timeout: 20)
                     let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     let outText = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
@@ -175,7 +141,6 @@ public enum AntigravityCleaner {
                     }
                     continuation.resume(returning: ())
                 } catch {
-                    timer.cancel()
                     continuation.resume(throwing: CoreError("无法启动 agy clean：\(error.localizedDescription)"))
                 }
             }
@@ -190,7 +155,6 @@ public enum AntigravityCleaner {
         remoteBinaryPath: String?,
         initialFailures: [String: String]
     ) async throws -> BatchDeleteOutcome {
-        let dirName = dataDir.rawValue
         let script: String
         if dataDir == .cli {
             let agyCmd: String
@@ -211,29 +175,12 @@ public enum AntigravityCleaner {
             if command -v \(agyCmd) >/dev/null 2>&1 || [ -x \(agyCmd) ]; then
               \(agyCmd) conversations clean --yes $ids
             else
-              for cid in $ids; do
-                rm -rf "$HOME/.gemini/\(dirName)/conversations/$cid.db" \
-                       "$HOME/.gemini/\(dirName)/conversations/$cid.db-wal" \
-                       "$HOME/.gemini/\(dirName)/conversations/$cid.db-shm" \
-                       "$HOME/.gemini/\(dirName)/conversations/$cid.pb" \
-                       "$HOME/.gemini/\(dirName)/brain/$cid" \
-                       "$HOME/.gemini/\(dirName)/annotations/$cid.pbtxt"
-              done
+              echo "未找到 agy，已取消删除" >&2
+              exit 1
             fi
             """
         } else {
-            script = """
-            while IFS= read -r cid; do
-              [ -n "$cid" ] || continue
-              case "$cid" in *[!a-zA-Z0-9_-]*) echo "invalid id" >&2; exit 2;; esac
-              rm -rf "$HOME/.gemini/\(dirName)/conversations/$cid.db" \
-                     "$HOME/.gemini/\(dirName)/conversations/$cid.db-wal" \
-                     "$HOME/.gemini/\(dirName)/conversations/$cid.db-shm" \
-                     "$HOME/.gemini/\(dirName)/conversations/$cid.pb" \
-                     "$HOME/.gemini/\(dirName)/brain/$cid" \
-                     "$HOME/.gemini/\(dirName)/annotations/$cid.pbtxt"
-            done
-            """
+            throw CoreError("请在 Antigravity 桌面端删除，未直接修改数据库。")
         }
 
         let args = try SSHConfig.sshArgs(host: host, socket: socket) + [script]
@@ -247,7 +194,7 @@ public enum AntigravityCleaner {
                 let inPipe = Pipe()
                 let errPipe = Pipe()
                 proc.standardInput = inPipe
-                proc.standardOutput = Pipe()
+                proc.standardOutput = FileHandle.nullDevice
                 proc.standardError = errPipe
 
                 let timer = DispatchWorkItem { if proc.isRunning { proc.terminate() } }

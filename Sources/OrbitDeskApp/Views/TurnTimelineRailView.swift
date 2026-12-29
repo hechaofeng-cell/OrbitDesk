@@ -43,7 +43,7 @@ struct TurnTimelineRailView: View {
                 VStack {
                     Spacer(minLength: 0)
                     ScrollView(.vertical, showsIndicators: false) {
-                        VStack(spacing: 0) {
+                        LazyVStack(spacing: 0) {
                             ForEach(turns) { turn in
                                 let isActive = (activeTurnId ?? turns.last?.id) == turn.id
                                 let isHovered = hoveredTurnId == turn.id
@@ -62,17 +62,18 @@ struct TurnTimelineRailView: View {
                                     }
                                     .frame(width: 22, height: dotRowHeight)
                                     .contentShape(Rectangle())
-                                    .background(
-                                        GeometryReader { dotGeo in
-                                            Color.clear.preference(
-                                                key: TurnDotMidYPreferenceKey.self,
-                                                value: [turn.id: dotGeo.frame(in: .named("turn-rail-space")).midY]
-                                            )
+                                    .background {
+                                        if isHovered {
+                                            GeometryReader { dotGeo in
+                                                Color.clear.preference(
+                                                    key: TurnDotMidYPreferenceKey.self,
+                                                    value: [turn.id: dotGeo.frame(in: .named("turn-rail-space")).midY]
+                                                )
+                                            }
                                         }
-                                    )
+                                    }
                                 }
                                 .buttonStyle(.plain)
-                                .pointingHandCursor()
                                 .onHover { entering in
                                     handleDotHover(turnId: turn.id, entering: entering)
                                 }
@@ -81,15 +82,16 @@ struct TurnTimelineRailView: View {
                         .padding(.vertical, 8)
                     }
                     .frame(width: 24, height: railHeight)
+                    .pointingHandCursor()
                     Spacer(minLength: 0)
                 }
                 .padding(.leading, 6)
 
                 // Floating preview card anchored smoothly next to the hovered dot
-                if let turn = hoveredTurn {
+                if let turn = hoveredTurn, let midY = dotMidY[turn.id] {
                     let cardWidth = min(286, max(210, viewportSize.width - 54))
                     let estimatedCardHeight: CGFloat = turn.replyPreview.isEmpty ? 88 : 148
-                    let rawY = (dotMidY[turn.id] ?? (viewportSize.height / 2)) - estimatedCardHeight / 2
+                    let rawY = midY - estimatedCardHeight / 2
                     let clampedY = min(
                         max(14, rawY),
                         max(14, viewportSize.height - estimatedCardHeight - 16)

@@ -234,7 +234,7 @@ private struct PointingHandCursorView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: CursorNSView, context: Context) {
-        nsView.window?.invalidateCursorRects(for: nsView)
+        // AppKit resets cursor rects on layout. Content-only changes need no invalidation.
     }
 }
 
@@ -262,5 +262,18 @@ extension String {
             return "~" + dropFirst(home.count)
         }
         return self
+    }
+}
+
+struct SidebarPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(!enabled ? 0.5 : configuration.isPressed ? 0.65 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.975 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: configuration.isPressed ? 0.055 : 0.11),
+                       value: configuration.isPressed)
     }
 }

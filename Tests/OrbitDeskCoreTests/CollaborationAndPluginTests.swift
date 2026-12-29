@@ -101,7 +101,7 @@ struct CollaborationAndPluginTests {
             executable: "/bin/echo",
             arguments: ["RES:", "{{prompt}}"]
         )
-        let req1 = ProviderTurnRequest(profile: echoProfile, cwd: "/tmp", prompt: "hello-collab")
+        let req1 = ProviderTurnRequest(profile: echoProfile, cwd: "/tmp", prompt: "hello-collab", permissionMode: .fullAccess)
         let res1 = try await AgentProviderRegistry.shared.runTurn(req1, onEvent: { _ in }, onConfirm: { _ in false })
         #expect(res1.fullText.trimmingCharacters(in: .whitespacesAndNewlines) == "RES: hello-collab")
 
@@ -112,7 +112,7 @@ struct CollaborationAndPluginTests {
             executable: "/bin/cat",
             arguments: []
         )
-        let req2 = ProviderTurnRequest(profile: catProfile, cwd: "/tmp", prompt: "from-stdin")
+        let req2 = ProviderTurnRequest(profile: catProfile, cwd: "/tmp", prompt: "from-stdin", permissionMode: .fullAccess)
         let res2 = try await AgentProviderRegistry.shared.runTurn(req2, onEvent: { _ in }, onConfirm: { _ in false })
         #expect(res2.fullText.trimmingCharacters(in: .whitespacesAndNewlines) == "from-stdin")
 
@@ -218,5 +218,48 @@ struct CollaborationAndPluginTests {
             lastSeenIndex: 0
         )
         #expect(prompt.contains("SSH (192.168.1.50): /home/dev/proj"))
+    }
+
+    @Test("CollabRoomStore ignores empty-array clobber and falls back to sidecar backup on corruption")
+    func collabRoomStoreDataLossProtection() throws {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("orbitdesk-rooms-guard-\(UUID().uuidString)")
+        let file = dir.appendingPathComponent("collab-rooms-v1.json")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = CollabRoomStore(fileURL: file)
+        var room = CollabRoom(title: "重要三智能体协作", cwd: "/tmp/qe")
+        room.messages.append(CollabMessage(senderType: .user, senderName: "你", text: "不要丢失这条记录"))
+        store.saveSync([room])
+
+        // Empty array save must NOT overwrite an existing room file.
+        store.saveSync([])
+        let afterEmpty = store.loadAll()
+        #expect(afterEmpty.count == 1)
+        #expect(afterEmpty[0].messages.count == 1)
+        #expect(afterEmpty[0].messages[0].text == "不要丢失这条记录")
+
+        // Saving a subsequent update writes the previous non-empty history to `.bak`.
+        let replacement = CollabRoom(title: "新空房", cwd: "/tmp/empty")
+        store.saveSync([replacement])
+        let bakFile = file.appendingPathExtension("bak")
+        #expect(FileManager.default.fileExists(atPath: bakFile.path))
+
+        // If primary file becomes corrupted, loadAll() recovers from `.bak`.
+        try Data("corrupted-json".utf8).write(to: file)
+        let recovered = store.loadAll()
+        #expect(recovered.count == 1)
+        #expect(recovered[0].title == "重要三智能体协作")
+        #expect(recovered[0].messages.first?.text == "不要丢失这条记录")
+
+        // One-shot `.pending-restore` replaces an empty default room and preserves any non-empty room.
+        store.saveSync([CollabRoom(title: "默认协作室", cwd: "/tmp/empty")])
+        let pendingURL = file.appendingPathExtension("pending-restore")
+        let pendingStore = CollabRoomStore(fileURL: pendingURL)
+        pendingStore.saveSync([room])
+        let merged = store.loadAll()
+        #expect(merged.count == 1)
+        #expect(merged[0].title == "重要三智能体协作")
+        #expect(!FileManager.default.fileExists(atPath: pendingURL.path))
     }
 }

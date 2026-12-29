@@ -270,11 +270,12 @@ public enum ProjectFilterEngine {
         var order: [String] = []
         var grouped: [String: [ThreadSummary]] = [:]
         for thread in threads {
-            if grouped[thread.cwd] == nil {
-                order.append(thread.cwd)
-                grouped[thread.cwd] = []
+            let groupCwd = (thread.projectRoot?.isEmpty == false) ? thread.projectRoot! : thread.cwd
+            if grouped[groupCwd] == nil {
+                order.append(groupCwd)
+                grouped[groupCwd] = []
             }
-            grouped[thread.cwd]?.append(thread)
+            grouped[groupCwd]?.append(thread)
         }
 
         let cutoffMs: Double = preferences.recentDaysLimit > 0
@@ -329,7 +330,9 @@ public enum ProjectFilterEngine {
             if query.isEmpty {
                 visibleItems = allItems
             } else {
-                visibleItems = allItems.filter { ($0.title + " " + $0.cwd).lowercased().contains(query) }
+                visibleItems = allItems.filter {
+                    ($0.title + " " + $0.cwd + " " + ($0.projectName ?? "")).lowercased().contains(query)
+                }
             }
             guard !visibleItems.isEmpty else { continue }
 

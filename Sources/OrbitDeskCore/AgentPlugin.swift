@@ -88,6 +88,7 @@ public struct AgentProfile: Identifiable, Codable, Hashable, Sendable {
     public var modelName: String
     public var apiKeyEnvVar: String
     public var apiKeyDirect: String
+    public var credentialID: UUID?
 
     // Whether custom CLI/ACP plugins may be invoked on connected remote SSH hosts
     public var supportsRemoteSSH: Bool
@@ -129,7 +130,7 @@ public struct AgentProfile: Identifiable, Codable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, name, mentionHandle, protocolKind, roleHint, accentColorHex
         case isBuiltIn, isEnabled, executable, arguments
-        case baseURL, modelName, apiKeyEnvVar, apiKeyDirect, supportsRemoteSSH
+        case baseURL, modelName, apiKeyEnvVar, apiKeyDirect, credentialID, supportsRemoteSSH
     }
 
     public init(from decoder: Decoder) throws {
@@ -148,6 +149,7 @@ public struct AgentProfile: Identifiable, Codable, Hashable, Sendable {
         self.baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
         self.modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? ""
         self.apiKeyEnvVar = try c.decodeIfPresent(String.self, forKey: .apiKeyEnvVar) ?? ""
+        self.credentialID = try c.decodeIfPresent(UUID.self, forKey: .credentialID)
         self.apiKeyDirect = try c.decodeIfPresent(String.self, forKey: .apiKeyDirect) ?? ""
         self.supportsRemoteSSH = try c.decodeIfPresent(Bool.self, forKey: .supportsRemoteSSH)
             ?? (self.protocolKind == .codex || self.protocolKind == .agy || self.protocolKind == .openAICompatible)
@@ -330,6 +332,7 @@ public final class AgentPluginStore: @unchecked Sendable {
     private let fileURL: URL
     private let lock = NSLock()
     private var customProfiles: [AgentProfile] = []
+    public private(set) var migrationError: String?
 
     public init(fileURL: URL? = nil) {
         if let fileURL {
@@ -342,6 +345,10 @@ public final class AgentPluginStore: @unchecked Sendable {
                 .appendingPathComponent("plugins.json")
         }
         self.customProfiles = Self.loadFromDisk(url: self.fileURL)
+        if customProfiles.contains(where: { !$0.apiKeyDirect.isEmpty }) {
+            do { try commit(customProfiles) }
+            catch { migrationError = "旧版密钥仍在配置文件中，请检查钥匙串并重新保存插件。" }
+        }
     }
 
     public func allProfiles() -> [AgentProfile] {
@@ -372,23 +379,45 @@ public final class AgentPluginStore: @unchecked Sendable {
         sanitized.mentionHandle = AgentProfile.sanitizeHandle(sanitized.mentionHandle.isEmpty ? sanitized.name : sanitized.mentionHandle)
 
         lock.lock()
-        if let idx = customProfiles.firstIndex(where: { $0.id == sanitized.id }) {
-            customProfiles[idx] = sanitized
+        defer { lock.unlock() }
+        var next = customProfiles
+        if let idx = next.firstIndex(where: { $0.id == sanitized.id }) {
+            if next[idx].baseURL != sanitized.baseURL { sanitized.credentialID = nil }
+            next[idx] = sanitized
         } else {
-            customProfiles.append(sanitized)
+            next.append(sanitized)
         }
-        let snapshot = customProfiles
-        lock.unlock()
-
-        try Self.writeToDisk(snapshot, url: fileURL)
+        try commit(next)
     }
 
     public func delete(id: String) throws {
         lock.lock()
-        customProfiles.removeAll { $0.id == id }
-        let snapshot = customProfiles
-        lock.unlock()
-        try Self.writeToDisk(snapshot, url: fileURL)
+        defer { lock.unlock() }
+        try commit(customProfiles.filter { $0.id != id })
+    }
+
+    private func commit(_ profiles: [AgentProfile]) throws {
+        var next = profiles
+        var added = [(UUID, String)]()
+        do {
+            for i in next.indices where !next[i].apiKeyDirect.isEmpty {
+                let id = try PluginCredentials.store(next[i].apiKeyDirect, endpoint: next[i].baseURL)
+                added.append((id, next[i].baseURL))
+                next[i].credentialID = id
+                next[i].apiKeyDirect = ""
+            }
+            try Self.writeToDisk(next, url: fileURL)
+        } catch {
+            for (id, endpoint) in added { PluginCredentials.remove(id, endpoint: endpoint) }
+            throw error
+        }
+        for old in customProfiles {
+            if let id = old.credentialID, !next.contains(where: { $0.credentialID == id }) {
+                PluginCredentials.remove(id, endpoint: old.baseURL)
+            }
+        }
+        customProfiles = next
+        migrationError = nil
     }
 
     private static func loadFromDisk(url: URL) -> [AgentProfile] {
@@ -408,13 +437,9 @@ public final class AgentPluginStore: @unchecked Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(DiskEnvelope(customProfiles: profiles))
         let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tmp) }
         try data.write(to: tmp, options: .atomic)
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
-        if fm.fileExists(atPath: url.path) {
-            _ = try fm.replaceItemAt(url, withItemAt: tmp)
-        } else {
-            try fm.moveItem(at: tmp, to: url)
-        }
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+        guard rename(tmp.path, url.path) == 0 else { throw CoreError("无法保存插件配置。") }
     }
 }
