@@ -1,8 +1,8 @@
-# DeskSill Agent（原生 macOS 版）
+# OrbitDesk（原生 macOS 版）
 
 基于 **SwiftUI + AppKit + PDFKit + QuickLook + WKWebView** 从零重构的纯原生 macOS 多智能体桌面工作台（成品 `.app` 约 **13 MB**、**零外部 Swift 依赖**，彻底告别 Electron）。
 
-灵感源自开源桌面工作台 [DeskSill](https://github.com/mmmmiss/DeskSill)，在此基础上围绕 **本机 + SSH 远端 Agent 工作流**、**同窗口多智能体协作** 与 **文档联调检查器** 做了彻底的原生化重构。
+围绕 **本机 + SSH 远端 Agent 工作流**、**同窗口多智能体协作** 与 **文档联调检查器** 设计。
 
 ## 核心特性
 
@@ -11,7 +11,7 @@
   - 简洁单行项目树：默认隐藏已删除的本机旧目录记录，悬停/右键可定位或拷贝完整路径。
 - **统一管理本机与 SSH 远端 Agent（Codex & Antigravity）**
   - 同时接入 `codex app-server` 与 `agy acp`（JSON-RPC 2.0），Antigravity 支持切换「全部 / 桌面端 / CLI」数据源，并在连接 SSH 时自动识别远端目录与授权状态。
-  - **SWR 本地磁盘缓存 + 常驻 RPC 连接池**：会话列表与模型目录自动缓存至 `Application Support/DeskSill Agent/cache/`，冷启动秒开、超期后台静默刷新；常驻 `PersistentAgentPool`（空闲 4 分钟自动回收、断线透明重连）配合 `-oGSSAPIAuthentication=no` 与远端二进制路径缓存，大幅缩短本机与 SSH 响应延迟。
+  - **SWR 本地磁盘缓存 + 常驻 RPC 连接池**：会话列表与模型目录自动缓存至 `Application Support/OrbitDesk/cache/`，冷启动秒开、超期后台静默刷新；常驻 `PersistentAgentPool`（空闲 4 分钟自动回收、断线透明重连）配合 `-oGSSAPIAuthentication=no` 与远端二进制路径缓存，大幅缩短本机与 SSH 响应延迟。
   - **可靠删除与清晰诊断**：批量删除复用单一 RPC 连接，完整保留错误码、stderr 与多端写锁提示，避免旧刷新回写已删项。
 - **4 档原生权限浮层（对话 & 协作室通用）**
   - 采用圆角 `.popover` 卡片呈现 4 档权限，并精确映射到底层协议：
@@ -40,24 +40,30 @@
 ## 构建、测试与安装
 
 ```sh
-# 1. 运行全部单元测试（6 个测试套件，31 项用例）
+# 1. 运行全部单元测试
 swift test
 
 # 2. 直接运行调试版
-swift run DeskSillAgent
+swift run OrbitDesk
 
 # 3. 打包并 ad-hoc 签名原生 Release .app（默认输出至 /tmp，可指定目标目录）
 chmod +x scripts/build-app.sh
 ./scripts/build-app.sh ~/Applications
 ```
 
-> 离线 Word 编辑器资源 `Sources/DeskSillApp/Resources/word-editor.html` 与应用图标 `assets/AppIcon.icns` 已内置在仓库中，克隆后无需 Node 环境即可直接编译打包。
+> 离线 Word 编辑器资源 `Sources/OrbitDeskApp/Resources/word-editor.html` 与应用图标 `assets/AppIcon.icns` 已内置在仓库中，克隆后无需 Node 环境即可直接编译打包。
 
 ## 架构概览
 
-- `Sources/DeskSillCore/`：协议与核心引擎（`AgentSession`、`PersistentAgentPool`、`ThreadCacheStore`、`SSHConfig`、`RemoteManager`、`AntigravityCleaner`、`AgentPlugin`、`ProviderRunners`、`CollaborationModels`、`ProjectFileService`、`WorkbenchStorage`）
-- `Sources/DeskSillApp/`：纯原生 SwiftUI + AppKit 界面与 `@Observable` 状态层（`AppModel`、`SidebarView`、`ConversationView`、`CollaborationWorkspaceView`、`ComposerView`、`InspectorView`、`SettingsView` 等）
-- `Tests/DeskSillCoreTests/`：Swift Testing 自动化测试套件
+- `Sources/OrbitDeskCore/`：协议与核心引擎（`AgentSession`、`PersistentAgentPool`、`ThreadCacheStore`、`SSHConfig`、`RemoteManager`、`AntigravityCleaner`、`AgentPlugin`、`ProviderRunners`、`CollaborationModels`、`ProjectFileService`、`WorkbenchStorage`）
+- `Sources/OrbitDeskApp/`：纯原生 SwiftUI + AppKit 界面与 `@Observable` 状态层（`AppModel`、`SidebarView`、`ConversationView`、`CollaborationWorkspaceView`、`ComposerView`、`InspectorView`、`SettingsView` 等）
+- `Tests/OrbitDeskCoreTests/`：Swift Testing 自动化测试套件
+
+如需重新生成 Word 编辑器资源，在仓库根目录运行 `npm ci` 和 `npm run build:word`。
+
+## 致谢
+
+项目灵感来自 [DeskSill](https://github.com/mmmmiss/DeskSill)，应用图标沿用该项目的资源。
 
 ## License
 

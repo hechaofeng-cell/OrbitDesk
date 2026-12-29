@@ -2,32 +2,32 @@
 import PackageDescription
 
 let package = Package(
-    name: "DeskSillMac",
+    name: "OrbitDesk",
     defaultLocalization: "zh-Hans",
     platforms: [
         .macOS(.v14)
     ],
     products: [
-        .library(name: "DeskSillCore", targets: ["DeskSillCore"]),
-        .executable(name: "DeskSillAgent", targets: ["DeskSillApp"])
+        .library(name: "OrbitDeskCore", targets: ["OrbitDeskCore"]),
+        .executable(name: "OrbitDesk", targets: ["OrbitDeskApp"])
     ],
     targets: [
         .target(
-            name: "DeskSillCore",
-            path: "Sources/DeskSillCore"
+            name: "OrbitDeskCore",
+            path: "Sources/OrbitDeskCore"
         ),
         .executableTarget(
-            name: "DeskSillApp",
-            dependencies: ["DeskSillCore"],
-            path: "Sources/DeskSillApp",
+            name: "OrbitDeskApp",
+            dependencies: ["OrbitDeskCore"],
+            path: "Sources/OrbitDeskApp",
             resources: [
                 .copy("Resources")
             ]
         ),
         .testTarget(
-            name: "DeskSillCoreTests",
-            dependencies: ["DeskSillCore"],
-            path: "Tests/DeskSillCoreTests"
+            name: "OrbitDeskCoreTests",
+            dependencies: ["OrbitDeskCore"],
+            path: "Tests/OrbitDeskCoreTests"
         )
     ]
 )

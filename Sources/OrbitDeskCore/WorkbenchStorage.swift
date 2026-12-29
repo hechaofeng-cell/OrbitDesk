@@ -1,0 +1,306 @@
+import Foundation
+
+/// Pure local-first storage for Markdown Notes (`notes/*.md`), Todos (`todos.json`), and native ZIP Backup.
+public enum WorkbenchStorage {
+    private static func formatISO(_ date: Date) -> String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.string(from: date)
+    }
+
+    private static func parseDate(_ s: String) -> Date? {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.date(from: s) ?? ISO8601DateFormatter().date(from: s)
+    }
+
+    public static func ensureWorkspaceDirectories(at workspacePath: String) throws {
+        let fm = FileManager.default
+        let notesDir = (workspacePath as NSString).appendingPathComponent("notes")
+        try fm.createDirectory(atPath: workspacePath, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: notesDir, withIntermediateDirectories: true)
+    }
+
+    public static func sanitizeFileName(_ name: String) -> String {
+        let invalid = CharacterSet(charactersIn: "<>:\"/\\|?*")
+        var cleaned = name
+            .components(separatedBy: invalid)
+            .joined(separator: "-")
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        if cleaned.count > 100 {
+            cleaned = String(cleaned.prefix(100)).trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        }
+        return cleaned.isEmpty ? "未命名笔记" : cleaned
+    }
+
+    // MARK: - Markdown Frontmatter Codec (Compatible with original OrbitDesk notes/*.md)
+
+    public static func parseMarkdownNote(raw: String, relativePath: String, fallbackDate: Date = Date()) -> NoteItem {
+        let normalizedRel = relativePath.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let baseName = ((normalizedRel as NSString).lastPathComponent as NSString).deletingPathExtension
+        let rawDir = (normalizedRel as NSString).deletingLastPathComponent
+        let folder = (rawDir == "." || rawDir.isEmpty) ? "" : rawDir
+
+        var title = baseName.isEmpty ? "未命名笔记" : baseName
+        var tags: [String] = []
+        var pinned = false
+        var createdAt = fallbackDate
+        var updatedAt = fallbackDate
+        var body = raw
+
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        if normalized.hasPrefix("---\n"),
+           let endRange = normalized.range(of: "\n---\n", range: normalized.index(normalized.startIndex, offsetBy: 4)..<normalized.endIndex) {
+            let headerText = String(normalized[normalized.index(normalized.startIndex, offsetBy: 4)..<endRange.lowerBound])
+            body = String(normalized[endRange.upperBound...])
+            if body.hasPrefix("\n") { body.removeFirst() }
+
+            for line in headerText.split(whereSeparator: \.isNewline) {
+                guard let colon = line.firstIndex(of: ":") else { continue }
+                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let rawVal = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                let val = unquoteYAML(rawVal)
+                switch key {
+                case "title":
+                    if !val.isEmpty { title = val }
+                case "pinned":
+                    pinned = val.lowercased() == "true" || val == "1"
+                case "tags":
+                    let inner = rawVal.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+                    if !inner.isEmpty {
+                        tags = inner
+                            .split(separator: ",")
+                            .map { unquoteYAML(String($0).trimmingCharacters(in: .whitespaces)) }
+                            .filter { !$0.isEmpty }
+                    }
+                case "created", "createdat", "created_at":
+                    if let d = parseDate(val) { createdAt = d }
+                case "updated", "updatedat", "updated_at":
+                    if let d = parseDate(val) { updatedAt = d }
+                default:
+                    break
+                }
+            }
+        }
+
+        return NoteItem(
+            relativePath: normalizedRel,
+            title: title,
+            folder: folder,
+            tags: tags,
+            pinned: pinned,
+            body: body,
+            createdAt: createdAt,
+            updatedAt: updatedAt
+        )
+    }
+
+    public static func serializeMarkdownNote(_ note: NoteItem) -> String {
+        let escapedTitle = note.title.replacingOccurrences(of: "\"", with: "\\\"")
+        let tagList = note.tags.map { "\"\($0.replacingOccurrences(of: "\"", with: "\\\""))\"" }.joined(separator: ", ")
+        let createdStr = formatISO(note.createdAt)
+        let updatedStr = formatISO(note.updatedAt)
+        return """
+        ---
+        title: "\(escapedTitle)"
+        tags: [\(tagList)]
+        pinned: \(note.pinned ? "true" : "false")
+        createdAt: "\(createdStr)"
+        updatedAt: "\(updatedStr)"
+        ---
+
+        \(note.body)
+        """
+    }
+
+    private static func unquoteYAML(_ s: String) -> String {
+        if (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")), s.count >= 2 {
+            return String(s.dropFirst().dropLast()).replacingOccurrences(of: "\\\"", with: "\"")
+        }
+        return s
+    }
+
+    // MARK: - Notes Disk Operations
+
+    public static func loadAllNotes(workspacePath: String) throws -> [NoteItem] {
+        try ensureWorkspaceDirectories(at: workspacePath)
+        let fm = FileManager.default
+        let notesRoot = (workspacePath as NSString).appendingPathComponent("notes")
+        let rootURL = URL(fileURLWithPath: notesRoot)
+        guard let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        var notes: [NoteItem] = []
+        let canonicalRoot = rootURL.standardizedFileURL.path
+        for case let fileURL as URL in enumerator {
+            guard fileURL.pathExtension.lowercased() == "md" else { continue }
+            let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey])
+            guard vals?.isRegularFile == true else { continue }
+            let fullPath = fileURL.standardizedFileURL.path
+            guard fullPath.hasPrefix(canonicalRoot + "/") else { continue }
+            let rel = String(fullPath.dropFirst(canonicalRoot.count + 1))
+            if let raw = try? String(contentsOf: fileURL, encoding: .utf8) {
+                notes.append(parseMarkdownNote(raw: raw, relativePath: rel, fallbackDate: vals?.contentModificationDate ?? Date()))
+            }
+        }
+
+        notes.sort {
+            if $0.pinned != $1.pinned { return $0.pinned && !$1.pinned }
+            return $0.updatedAt > $1.updatedAt
+        }
+        return notes
+    }
+
+    public static func saveNote(_ note: NoteItem, workspacePath: String) throws -> NoteItem {
+        try ensureWorkspaceDirectories(at: workspacePath)
+        let notesRoot = (workspacePath as NSString).appendingPathComponent("notes")
+        let targetURL = try safeSubpath(baseDir: notesRoot, relPath: note.relativePath)
+        try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        var updated = note
+        updated.updatedAt = Date()
+        let content = serializeMarkdownNote(updated)
+        try atomicWrite(Data(content.utf8), to: targetURL)
+        return updated
+    }
+
+    public static func createNote(title: String = "未命名笔记", folder: String = "", workspacePath: String) throws -> NoteItem {
+        try ensureWorkspaceDirectories(at: workspacePath)
+        let notesRoot = (workspacePath as NSString).appendingPathComponent("notes")
+        let baseName = sanitizeFileName(title)
+        let cleanFolder = folder.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+
+        var candidateRel = cleanFolder.isEmpty ? "\(baseName).md" : "\(cleanFolder)/\(baseName).md"
+        var index = 2
+        while FileManager.default.fileExists(atPath: (notesRoot as NSString).appendingPathComponent(candidateRel)) {
+            candidateRel = cleanFolder.isEmpty ? "\(baseName) \(index).md" : "\(cleanFolder)/\(baseName) \(index).md"
+            index += 1
+        }
+
+        let now = Date()
+        let note = NoteItem(
+            relativePath: candidateRel,
+            title: title,
+            folder: cleanFolder,
+            tags: [],
+            pinned: false,
+            body: "# \(title)\n\n",
+            createdAt: now,
+            updatedAt: now
+        )
+        return try saveNote(note, workspacePath: workspacePath)
+    }
+
+    public static func deleteNote(relativePath: String, workspacePath: String) throws {
+        let notesRoot = (workspacePath as NSString).appendingPathComponent("notes")
+        let targetURL = try safeSubpath(baseDir: notesRoot, relPath: relativePath)
+        if FileManager.default.fileExists(atPath: targetURL.path) {
+            try FileManager.default.removeItem(at: targetURL)
+        }
+    }
+
+    // MARK: - Todos Disk Operations
+
+    public static func loadTodos(workspacePath: String) throws -> [TodoItem] {
+        try ensureWorkspaceDirectories(at: workspacePath)
+        let fileURL = URL(fileURLWithPath: workspacePath).appendingPathComponent("todos.json")
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return [] }
+        let data = try Data(contentsOf: fileURL)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode([TodoItem].self, from: data)
+    }
+
+    public static func saveTodos(_ todos: [TodoItem], workspacePath: String) throws {
+        try ensureWorkspaceDirectories(at: workspacePath)
+        let fileURL = URL(fileURLWithPath: workspacePath).appendingPathComponent("todos.json")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(todos)
+        try atomicWrite(data, to: fileURL)
+    }
+
+    private static func countBackupFiles(at rootURL: URL) -> Int {
+        let fm = FileManager.default
+        var fileCount = 0
+        if let enumerator = fm.enumerator(at: rootURL, includingPropertiesForKeys: [.isRegularFileKey]) {
+            for case let url as URL in enumerator {
+                if url.lastPathComponent.hasSuffix(".tmp") || url.lastPathComponent == ".DS_Store" { continue }
+                if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                    fileCount += 1
+                }
+            }
+        }
+        return fileCount
+    }
+
+    // MARK: - Native macOS ZIP Backup
+
+    public static func exportBackupZip(workspacePath: String, destinationZipPath: String) async throws -> BackupStats {
+        try ensureWorkspaceDirectories(at: workspacePath)
+        let fm = FileManager.default
+        let destURL = URL(fileURLWithPath: destinationZipPath)
+        try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if fm.fileExists(atPath: destinationZipPath) {
+            try fm.removeItem(atPath: destinationZipPath)
+        }
+
+        let rootURL = URL(fileURLWithPath: workspacePath)
+        let fileCount = countBackupFiles(at: rootURL)
+
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+                proc.currentDirectoryURL = rootURL
+                proc.arguments = ["-r", "-q", destinationZipPath, ".", "-x", "*.tmp", "*.DS_Store"]
+                let errPipe = Pipe()
+                proc.standardError = errPipe
+                do {
+                    try proc.run()
+                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    proc.waitUntilExit()
+                    // zip exits 12 when workspace is completely empty; treat as error only on real failures
+                    if proc.terminationStatus != 0 && proc.terminationStatus != 12 {
+                        let errStr = String(data: errData, encoding: .utf8) ?? "ZIP 打包失败。"
+                        continuation.resume(throwing: CoreError(errStr.trimmingCharacters(in: .whitespacesAndNewlines)))
+                        return
+                    }
+                    let attrs = try? FileManager.default.attributesOfItem(atPath: destinationZipPath)
+                    let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                    continuation.resume(returning: BackupStats(zipPath: destinationZipPath, fileCount: fileCount, sizeBytes: size))
+                } catch {
+                    continuation.resume(throwing: CoreError("无法启动系统 zip 工具：\(error.localizedDescription)"))
+                }
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private static func safeSubpath(baseDir: String, relPath: String) throws -> URL {
+        let base = URL(fileURLWithPath: baseDir).standardizedFileURL
+        let target = base.appendingPathComponent(relPath).standardizedFileURL
+        guard target.path == base.path || target.path.hasPrefix(base.path + "/") else {
+            throw CoreError("文件路径超出数据目录范围。")
+        }
+        return target
+    }
+
+    private static func atomicWrite(_ data: Data, to url: URL) throws {
+        let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        try data.write(to: tmp, options: .atomic)
+        if FileManager.default.fileExists(atPath: url.path) {
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+        } else {
+            try FileManager.default.moveItem(at: tmp, to: url)
+        }
+    }
+}

@@ -3,26 +3,23 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MAC_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-REPO_ROOT="$(cd "$MAC_ROOT/.." && pwd)"
 
-APP_NAME="DeskSill Agent"
-BUNDLE_ID="com.desksill.macagent"
+APP_NAME="OrbitDesk"
+BUNDLE_ID="com.orbitdesk.macagent"
 VERSION="2.0.0"
 
-OUTPUT_DIR="${1:-$(mktemp -d /tmp/desksill-mac-native.XXXXXXXX)}"
+OUTPUT_DIR="${1:-$(mktemp -d /tmp/orbitdesk-mac-native.XXXXXXXX)}"
 APP_BUNDLE="$OUTPUT_DIR/$APP_NAME.app"
 
-echo "==> 1. Building offline sandboxed Word editor bundle..."
-if [ -f "$MAC_ROOT/scripts/build-word-bundle.mjs" ] && [ -d "$REPO_ROOT/DeskSill/node_modules" ]; then
-  node "$MAC_ROOT/scripts/build-word-bundle.mjs"
-fi
+echo "==> 1. Checking offline sandboxed Word editor bundle..."
+test -s "$MAC_ROOT/Sources/OrbitDeskApp/Resources/word-editor.html"
 
 echo "==> 2. Compiling native arm64 SwiftUI app (release)..."
 cd "$MAC_ROOT"
 swift build -c release
 BIN_PATH="$(swift build -c release --show-bin-path)"
-EXECUTABLE="$BIN_PATH/DeskSillAgent"
-RESOURCE_BUNDLE="$BIN_PATH/DeskSillMac_DeskSillApp.bundle"
+EXECUTABLE="$BIN_PATH/OrbitDesk"
+RESOURCE_BUNDLE="$BIN_PATH/OrbitDesk_OrbitDeskApp.bundle"
 
 echo "==> 3. Assembling macOS .app bundle at $APP_BUNDLE ..."
 rm -rf "$APP_BUNDLE"
@@ -37,8 +34,6 @@ fi
 
 if [ -f "$MAC_ROOT/assets/AppIcon.icns" ]; then
   cp "$MAC_ROOT/assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-elif [ -f "$REPO_ROOT/DeskSill/build/icon.icns" ]; then
-  cp "$REPO_ROOT/DeskSill/build/icon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
@@ -73,7 +68,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>DeskSill Agent 需要通过 SSH 连接你选定的局域网主机，读取项目和对话，并运行远程 Agent。</string>
+  <string>OrbitDesk 需要通过 SSH 连接你选定的局域网主机，读取项目和对话，并运行远程 Agent。</string>
   <key>NSPrincipalClass</key>
   <string>NSApplication</string>
   <key>NSSupportsAutomaticTermination</key>

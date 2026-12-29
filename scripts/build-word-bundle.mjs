@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Builds a single offline, CSP-locked HTML bundle wrapping @heyirisai/docx-editor-react
- * for DeskSillMac's sandboxed WKWebView Word editor.
+ * for OrbitDesk's sandboxed WKWebView Word editor.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,10 +10,9 @@ import { createRequire } from 'node:module';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const macRoot = path.resolve(__dirname, '..');
-const legacyRoot = path.resolve(macRoot, '../DeskSill');
-const outPath = path.join(macRoot, 'Sources/DeskSillApp/Resources/word-editor.html');
+const outPath = path.join(macRoot, 'Sources/OrbitDeskApp/Resources/word-editor.html');
 
-const require = createRequire(path.join(legacyRoot, 'package.json'));
+const require = createRequire(path.join(macRoot, 'package.json'));
 const esbuild = require('esbuild');
 
 const entrySource = `
@@ -64,7 +63,7 @@ window.addEventListener('beforeinput', () => { interacted = true; }, true);
 
 const onChange = () => { if (interacted && !saving) post('changed'); };
 
-window.__desksillWord = {
+window.__orbitdeskWord = {
   load(base64) {
     try {
       interacted = false;
@@ -117,7 +116,7 @@ window.__desksillWord = {
 const result = await esbuild.build({
   stdin: {
     contents: entrySource,
-    resolveDir: legacyRoot,
+    resolveDir: macRoot,
     loader: 'js',
     sourcefile: 'word-bridge-entry.js'
   },

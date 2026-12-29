@@ -1,0 +1,14 @@
+{
+  "name": "orbitdesk-word-editor",
+  "private": true,
+  "scripts": {
+    "build:word": "node scripts/build-word-bundle.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "@heyirisai/docx-editor-react": "1.16.2",
+    "@heyirisai/docx-editor-i18n": "1.16.2"
+  }
+}
