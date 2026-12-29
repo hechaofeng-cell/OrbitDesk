@@ -1111,6 +1111,27 @@ private struct NoteMarkdownTextView: NSViewRepresentable {
     final class NoteEditorNSTextView: NSTextView {
         weak var coordinator: Coordinator?
 
+        private static let imagePasteboardTypes: [NSPasteboard.PasteboardType] = [
+            .png,
+            .tiff,
+            NSPasteboard.PasteboardType("public.jpeg"),
+            NSPasteboard.PasteboardType("public.heic")
+        ]
+
+        override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+            super.readablePasteboardTypes + [.fileURL] + Self.imagePasteboardTypes
+        }
+
+        override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+            if item.action == #selector(paste(_:)) && isEditable {
+                let pb = NSPasteboard.general
+                if pb.availableType(from: [.fileURL] + Self.imagePasteboardTypes) != nil {
+                    return true
+                }
+            }
+            return super.validateUserInterfaceItem(item)
+        }
+
         override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
             if let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
                !urls.isEmpty {
@@ -1130,11 +1151,16 @@ private struct NoteMarkdownTextView: NSViewRepresentable {
 
         override func paste(_ sender: Any?) {
             let pb = NSPasteboard.general
-            let hasPlainText = (pb.string(forType: .string)?.isEmpty == false)
-            if !hasPlainText {
-                if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-                   !urls.isEmpty {
-                    coordinator?.parent.onDropImageURLs(urls)
+            // 1. Finder-copied image/files (Finder also puts filename into .string, so check fileURL first!)
+            if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+               !urls.isEmpty {
+                coordinator?.parent.onDropImageURLs(urls)
+                return
+            }
+            // 2. Screenshots & copied images (macOS screenshot / Preview / WeChat / browser)
+            if let imgType = pb.availableType(from: Self.imagePasteboardTypes) {
+                if let data = pb.data(forType: imgType), let img = NSImage(data: data) {
+                    coordinator?.parent.onPasteImage(img)
                     return
                 }
                 if let img = NSImage(pasteboard: pb) {

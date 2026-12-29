@@ -588,6 +588,27 @@ struct MacGrowingTextView: NSViewRepresentable {
             super.keyDown(with: event)
         }
 
+        private static let imagePasteboardTypes: [NSPasteboard.PasteboardType] = [
+            .png,
+            .tiff,
+            NSPasteboard.PasteboardType("public.jpeg"),
+            NSPasteboard.PasteboardType("public.heic")
+        ]
+
+        override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+            super.readablePasteboardTypes + [.fileURL] + Self.imagePasteboardTypes
+        }
+
+        override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+            if item.action == #selector(paste(_:)) && isEditable {
+                let pb = NSPasteboard.general
+                if pb.availableType(from: [.fileURL] + Self.imagePasteboardTypes) != nil {
+                    return true
+                }
+            }
+            return super.validateUserInterfaceItem(item)
+        }
+
         override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
             if coordinator?.parent.onDropFileURLs != nil,
                let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
@@ -609,16 +630,19 @@ struct MacGrowingTextView: NSViewRepresentable {
 
         override func paste(_ sender: Any?) {
             let pb = NSPasteboard.general
-            let hasPlainText = (pb.string(forType: .string)?.isEmpty == false)
-            if !hasPlainText {
-                if let onDrop = coordinator?.parent.onDropFileURLs,
-                   let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-                   !urls.isEmpty {
-                    onDrop(urls)
+            if let onDrop = coordinator?.parent.onDropFileURLs,
+               let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+               !urls.isEmpty {
+                onDrop(urls)
+                return
+            }
+            if let onPasteImage = coordinator?.parent.onPasteImage,
+               let imgType = pb.availableType(from: Self.imagePasteboardTypes) {
+                if let data = pb.data(forType: imgType), let img = NSImage(data: data) {
+                    onPasteImage(img)
                     return
                 }
-                if let onPasteImage = coordinator?.parent.onPasteImage,
-                   let img = NSImage(pasteboard: pb) {
+                if let img = NSImage(pasteboard: pb) {
                     onPasteImage(img)
                     return
                 }

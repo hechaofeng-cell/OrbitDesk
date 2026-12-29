@@ -137,9 +137,22 @@ struct AppleNotesCodecTests {
         NSBezierPath.fill(NSRect(x: 0, y: 0, width: 24, height: 24))
         img.unlockFocus()
 
-        let saved = try WorkbenchStorage.saveNoteImage(img, suggestedName: "实验图", workspacePath: wsDir.path)
+        let saved = try WorkbenchStorage.saveNoteImage(img, suggestedName: "截屏2026-12-29 14.33.35 (2)", workspacePath: wsDir.path)
         #expect(saved.relativePath.hasPrefix("assets/"))
         #expect(saved.relativePath.hasSuffix(".png"))
+        #expect(!saved.relativePath.contains(" "))
+        #expect(!saved.relativePath.contains("("))
+        #expect(saved.altText == "截屏2026-12-29 14.33.35 (2)")
+
+        // Parser must also preserve existing paths containing spaces and parentheses
+        let legacyLine = "![截屏2026-12-29 14.33.35 (2)](assets/20261229-161641-13bcc3-截屏2026-12-29 14.33.35 (2).png)"
+        let parsedLegacy = try #require(WorkbenchStorage.parseMarkdownImageLine(legacyLine))
+        #expect(parsedLegacy.alt == "截屏2026-12-29 14.33.35 (2)")
+        #expect(parsedLegacy.source == "assets/20261229-161641-13bcc3-截屏2026-12-29 14.33.35 (2).png")
+
+        let titledLine = #"![图](assets/my chart.png "实验对比")"#
+        let parsedTitled = try #require(WorkbenchStorage.parseMarkdownImageLine(titledLine))
+        #expect(parsedTitled.source == "assets/my chart.png")
 
         let resolved = WorkbenchStorage.resolveNoteImageURL(saved.relativePath, workspacePath: wsDir.path)
         #expect(resolved != nil)

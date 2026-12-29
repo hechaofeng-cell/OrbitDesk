@@ -448,15 +448,7 @@ public enum AppleNotesCodec {
     }
 
     private static func parseMarkdownImageLine(_ trimmed: String) -> (alt: String, source: String)? {
-        guard trimmed.hasPrefix("!["),
-              trimmed.hasSuffix(")"),
-              let mid = trimmed.range(of: "](") else { return nil }
-        let alt = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 2)..<mid.lowerBound])
-        let rawTarget = String(trimmed[mid.upperBound..<trimmed.index(before: trimmed.endIndex)])
-            .trimmingCharacters(in: .whitespaces)
-        let source = rawTarget.split(separator: " ", maxSplits: 1).first.map(String.init) ?? rawTarget
-        guard !source.isEmpty else { return nil }
-        return (alt, source)
+        WorkbenchStorage.parseMarkdownImageLine(trimmed)
     }
 
     private static func renderImageToAppleNotesHTML(alt: String, source: String, assetBaseDirectory: String?) -> String {

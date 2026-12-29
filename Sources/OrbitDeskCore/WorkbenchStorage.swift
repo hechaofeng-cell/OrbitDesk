@@ -252,23 +252,25 @@ public enum WorkbenchStorage {
         }
 
         try ensureWorkspaceDirectories(at: workspacePath)
-        let stem = sanitizeFileName(sourceURL.deletingPathExtension().lastPathComponent)
+        let originalStem = sourceURL.deletingPathExtension().lastPathComponent
+        let altText = sanitizeFileName(originalStem)
+        let fileStem = sanitizeAssetFileName(originalStem)
         let stamp = imageTimestampPrefix()
 
         let webSafeDirectly: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
         if webSafeDirectly.contains(ext) {
-            let fileName = "\(stamp)-\(stem).\(ext)"
+            let fileName = "\(stamp)-\(fileStem).\(ext)"
             let relPath = "assets/\(fileName)"
             let destURL = try safeSubpath(baseDir: workspacePath, relPath: relPath)
             let data = try Data(contentsOf: sourceURL)
             try atomicWrite(data, to: destURL)
-            return (relPath, stem)
+            return (relPath, altText)
         }
 
         guard let img = NSImage(contentsOf: sourceURL) else {
             throw CoreError("无法读取图片「\(sourceURL.lastPathComponent)」。")
         }
-        return try saveNoteImage(img, suggestedName: stem, workspacePath: workspacePath)
+        return try saveNoteImage(img, suggestedName: altText, workspacePath: workspacePath)
     }
 
     /// Saves a pasted/captured `NSImage` into `<workspacePath>/assets/` and returns its portable relative path (`assets/...`).
@@ -297,12 +299,52 @@ public enum WorkbenchStorage {
             throw CoreError("图片保存编码失败。")
         }
 
-        let stem = sanitizeFileName(suggestedName)
-        let fileName = "\(imageTimestampPrefix())-\(stem).\(ext)"
+        let altText = sanitizeFileName(suggestedName)
+        let fileStem = sanitizeAssetFileName(suggestedName)
+        let fileName = "\(imageTimestampPrefix())-\(fileStem).\(ext)"
         let relPath = "assets/\(fileName)"
         let destURL = try safeSubpath(baseDir: workspacePath, relPath: relPath)
         try atomicWrite(data, to: destURL)
-        return (relPath, stem)
+        return (relPath, altText)
+    }
+
+    /// Sanitizes asset filenames to avoid whitespace and parentheses that break strict Markdown link parsers.
+    public static func sanitizeAssetFileName(_ raw: String) -> String {
+        let base = sanitizeFileName(raw)
+        let replaced = base
+            .replacingOccurrences(of: #"[\s\(\)\[\]]+"#, with: "-", options: .regularExpression)
+            .replacingOccurrences(of: #"-+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-_. "))
+        return replaced.isEmpty ? "image" : replaced
+    }
+
+    /// Parses a standalone Markdown image line `![alt](path)` while safely preserving spaces and parentheses
+    /// (e.g. macOS screenshots like `assets/20261229-截屏2026-12-29 14.33.35 (2).png`) and optional `"title"` captions.
+    public static func parseMarkdownImageLine(_ rawLine: String) -> (alt: String, source: String)? {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("!["),
+              trimmed.hasSuffix(")"),
+              let mid = trimmed.range(of: "](") else { return nil }
+        let alt = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 2)..<mid.lowerBound])
+        var target = String(trimmed[mid.upperBound..<trimmed.index(before: trimmed.endIndex)])
+            .trimmingCharacters(in: .whitespaces)
+        guard !target.isEmpty else { return nil }
+
+        // Handle Markdown angle-bracket destination: ![alt](<path with spaces.png> "optional title")
+        if target.hasPrefix("<"), let closeAngle = target.firstIndex(of: ">") {
+            let inside = String(target[target.index(after: target.startIndex)..<closeAngle]).trimmingCharacters(in: .whitespaces)
+            return inside.isEmpty ? nil : (alt, inside)
+        }
+
+        // Strip optional trailing quoted title: `path "caption"` or `path 'caption'`
+        if let quoteRegex = try? NSRegularExpression(pattern: #"\s+(?:"[^"]*"|'[^']*')\s*$"#) {
+            let ns = target as NSString
+            if let match = quoteRegex.firstMatch(in: target, range: NSRange(location: 0, length: ns.length)) {
+                target = ns.substring(to: match.range.location).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        guard !target.isEmpty else { return nil }
+        return (alt, target)
     }
 
     /// Resolves a Markdown image target (e.g. `assets/foo.png`, `../assets/foo.png`, or local path) to a local file URL.
@@ -348,20 +390,16 @@ public enum WorkbenchStorage {
         return nil
     }
 
-    /// Extracts local image paths referenced via `![alt](path)` in Markdown.
+    /// Extracts local image paths referenced via `![alt](path)` in Markdown (supports spaces and parentheses in filenames).
     public static func extractReferencedImagePaths(from markdown: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: #"!\[[^\]]*\]\(([^\)\s]+)(?:\s+"[^"]*")?\)"#) else {
-            return []
-        }
-        let ns = markdown as NSString
-        let matches = regex.matches(in: markdown, range: NSRange(location: 0, length: ns.length))
         var seen = Set<String>()
         var out: [String] = []
-        for m in matches {
-            let path = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !path.isEmpty && !seen.contains(path) {
-                seen.insert(path)
-                out.append(path)
+        for rawLine in markdown.split(whereSeparator: \.isNewline) {
+            if let parsed = parseMarkdownImageLine(String(rawLine)) {
+                if !seen.contains(parsed.source) {
+                    seen.insert(parsed.source)
+                    out.append(parsed.source)
+                }
             }
         }
         return out

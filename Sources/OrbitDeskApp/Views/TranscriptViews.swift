@@ -906,15 +906,7 @@ private enum MarkdownBlock {
     }
 
     private static func parseImageLine(_ s: String) -> (alt: String, source: String)? {
-        guard s.hasPrefix("!["),
-              s.hasSuffix(")"),
-              let mid = s.range(of: "](") else { return nil }
-        let alt = String(s[s.index(s.startIndex, offsetBy: 2)..<mid.lowerBound])
-        let rawTarget = String(s[mid.upperBound..<s.index(before: s.endIndex)])
-            .trimmingCharacters(in: .whitespaces)
-        let source = rawTarget.split(separator: " ", maxSplits: 1).first.map(String.init) ?? rawTarget
-        guard !source.isEmpty else { return nil }
-        return (alt, source)
+        WorkbenchStorage.parseMarkdownImageLine(s)
     }
 
     private static func isUnorderedListItem(_ s: String) -> Bool {
