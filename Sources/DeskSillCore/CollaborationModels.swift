@@ -74,6 +74,7 @@ public struct CollabRoom: Identifiable, Codable, Hashable, Sendable {
     public var cwd: String
     public var participantIds: [String]
     public var agentSessionIds: [String: String]
+    public var agentSessionDataDirs: [String: AgyDataDir]
     public var lastSeenMessageIndex: [String: Int]
     public var permissionMode: PermissionMode
     public var dispatchMode: CollabDispatchMode
@@ -87,6 +88,7 @@ public struct CollabRoom: Identifiable, Codable, Hashable, Sendable {
         cwd: String = "",
         participantIds: [String] = [AgentProfile.builtInAntigravityID, AgentProfile.builtInCodexID],
         agentSessionIds: [String: String] = [:],
+        agentSessionDataDirs: [String: AgyDataDir] = [:],
         lastSeenMessageIndex: [String: Int] = [:],
         permissionMode: PermissionMode = .readOnly,
         dispatchMode: CollabDispatchMode = .sequential,
@@ -99,6 +101,7 @@ public struct CollabRoom: Identifiable, Codable, Hashable, Sendable {
         self.cwd = cwd
         self.participantIds = participantIds
         self.agentSessionIds = agentSessionIds
+        self.agentSessionDataDirs = agentSessionDataDirs
         self.lastSeenMessageIndex = lastSeenMessageIndex
         self.permissionMode = permissionMode
         self.dispatchMode = dispatchMode
@@ -107,7 +110,7 @@ public struct CollabRoom: Identifiable, Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, host, cwd, participantIds, agentSessionIds, lastSeenMessageIndex
+        case id, title, host, cwd, participantIds, agentSessionIds, agentSessionDataDirs, lastSeenMessageIndex
         case permissionMode, allowEdit, dispatchMode, messages, updatedAt
     }
 
@@ -119,6 +122,7 @@ public struct CollabRoom: Identifiable, Codable, Hashable, Sendable {
         self.cwd = try c.decodeIfPresent(String.self, forKey: .cwd) ?? ""
         self.participantIds = try c.decodeIfPresent([String].self, forKey: .participantIds) ?? [AgentProfile.builtInAntigravityID, AgentProfile.builtInCodexID]
         self.agentSessionIds = try c.decodeIfPresent([String: String].self, forKey: .agentSessionIds) ?? [:]
+        self.agentSessionDataDirs = try c.decodeIfPresent([String: AgyDataDir].self, forKey: .agentSessionDataDirs) ?? [:]
         self.lastSeenMessageIndex = try c.decodeIfPresent([String: Int].self, forKey: .lastSeenMessageIndex) ?? [:]
         if let mode = try c.decodeIfPresent(PermissionMode.self, forKey: .permissionMode) {
             self.permissionMode = mode
@@ -139,6 +143,7 @@ public struct CollabRoom: Identifiable, Codable, Hashable, Sendable {
         try c.encode(cwd, forKey: .cwd)
         try c.encode(participantIds, forKey: .participantIds)
         try c.encode(agentSessionIds, forKey: .agentSessionIds)
+        try c.encode(agentSessionDataDirs, forKey: .agentSessionDataDirs)
         try c.encode(lastSeenMessageIndex, forKey: .lastSeenMessageIndex)
         try c.encode(permissionMode, forKey: .permissionMode)
         try c.encode(dispatchMode, forKey: .dispatchMode)

@@ -123,7 +123,7 @@ struct CollaborationAndPluginTests {
     }
 
     @Test("CollabRoomStore persists rooms and clears transient streaming statuses on reload")
-    func collabRoomStoreRoundTrip() {
+    func collabRoomStoreRoundTrip() throws {
         let dir = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("desksill-rooms-\(UUID().uuidString)")
         let file = dir.appendingPathComponent("collab-rooms-v1.json")
@@ -138,6 +138,35 @@ struct CollaborationAndPluginTests {
         #expect(loaded.count == 1)
         #expect(loaded[0].title == "联调室")
         #expect(loaded[0].messages.first?.status == "")
+
+        var roomWithDataDir = CollabRoom(title: "跨数据源室", cwd: "/tmp/app")
+        roomWithDataDir.agentSessionIds[AgentProfile.builtInAntigravityID] = "sess-cli-123"
+        roomWithDataDir.agentSessionDataDirs[AgentProfile.builtInAntigravityID] = .cli
+        store.saveSync([roomWithDataDir])
+        let reloadedDataDir = store.loadAll()
+        #expect(reloadedDataDir.count == 1)
+        #expect(reloadedDataDir[0].agentSessionIds[AgentProfile.builtInAntigravityID] == "sess-cli-123")
+        #expect(reloadedDataDir[0].agentSessionDataDirs[AgentProfile.builtInAntigravityID] == .cli)
+
+        // Backwards compatibility: legacy JSON without `agentSessionDataDirs`
+        let legacyJSON = """
+        {
+          "id": "11111111-1111-1111-1111-111111111111",
+          "title": "旧版协作室",
+          "host": "",
+          "cwd": "/tmp/app",
+          "participantIds": ["builtin.agy", "builtin.codex"],
+          "agentSessionIds": {"builtin.agy": "legacy-sess-id"},
+          "lastSeenMessageIndex": {"builtin.agy": 2},
+          "allowEdit": false,
+          "dispatchMode": "sequential",
+          "messages": []
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(CollabRoom.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.agentSessionIds[AgentProfile.builtInAntigravityID] == "legacy-sess-id")
+        #expect(decodedLegacy.agentSessionDataDirs.isEmpty)
+        #expect(decodedLegacy.permissionMode == .readOnly)
 
         let lockErr = AgentSession.formatRPCError(
             agent: .codex,

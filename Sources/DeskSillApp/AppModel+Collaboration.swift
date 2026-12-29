@@ -163,9 +163,15 @@ extension AppModel {
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             let path = url.path
+            let changed = collabRooms[idx].host != "" || collabRooms[idx].cwd != path
             grantRoot(host: "", cwd: path)
             collabRooms[idx].host = ""
             collabRooms[idx].cwd = path
+            if changed {
+                collabRooms[idx].agentSessionIds = [:]
+                collabRooms[idx].agentSessionDataDirs = [:]
+                collabRooms[idx].lastSeenMessageIndex = [:]
+            }
             if collabRooms[idx].title == "默认协作室" || collabRooms[idx].title == "多智能体协作室" {
                 collabRooms[idx].title = (path as NSString).lastPathComponent + " 协作"
             }
@@ -189,6 +195,7 @@ extension AppModel {
         if hostChanged || cwdChanged {
             // Reset per-agent session IDs when switching machine/project so threads never cross-bind
             collabRooms[idx].agentSessionIds = [:]
+            collabRooms[idx].agentSessionDataDirs = [:]
             collabRooms[idx].lastSeenMessageIndex = [:]
             if let inspector = collabInspectorStates[roomId] {
                 inspector.cwd = cwd
@@ -380,8 +387,9 @@ extension AppModel {
         let participants = roomParticipants(for: roomSnapshot)
 
         let existingSessionId = roomSnapshot.agentSessionIds[profile.id]
+        let resolvedDataDir = roomSnapshot.agentSessionDataDirs[profile.id] ?? defaultAgyWriteDir(for: roomSnapshot.host)
         let lastSeen = roomSnapshot.lastSeenMessageIndex[profile.id] ?? 0
-        let prompt = CollabPromptBuilder.buildPrompt(
+        let initialPrompt = CollabPromptBuilder.buildPrompt(
             for: profile,
             in: roomSnapshot,
             participants: participants,
@@ -445,36 +453,78 @@ extension AppModel {
                 workDir = roomSnapshot.cwd.isEmpty ? defaultLocalProject : roomSnapshot.cwd
             }
 
-            let turnReq = ProviderTurnRequest(
-                profile: profile,
-                host: roomSnapshot.host,
-                cwd: roomSnapshot.cwd.isEmpty ? defaultLocalProject : roomSnapshot.cwd,
-                prompt: prompt,
-                existingSessionId: existingSessionId,
-                permissionMode: permissionMode,
-                agyDataDir: defaultAgyWriteDir(for: roomSnapshot.host),
-                socket: socket,
-                remoteBinaryPath: remoteBin,
-                workingDirectory: workDir
-            )
-
-            let result = try await AgentProviderRegistry.shared.runTurn(
-                turnReq,
-                onEvent: { [weak self] event in
-                    Task { @MainActor [weak self] in
-                        self?.applyCollabStreamEvent(event, roomId: roomId, messageId: replyMsgId, profileId: profile.id)
+            func executeAttempt(sessionId: String?, dataDir: AgyDataDir, promptText: String) async throws -> ProviderTurnResult {
+                let turnReq = ProviderTurnRequest(
+                    profile: profile,
+                    host: roomSnapshot.host,
+                    cwd: roomSnapshot.cwd.isEmpty ? defaultLocalProject : roomSnapshot.cwd,
+                    prompt: promptText,
+                    existingSessionId: sessionId,
+                    permissionMode: permissionMode,
+                    agyDataDir: dataDir,
+                    socket: socket,
+                    remoteBinaryPath: remoteBin,
+                    workingDirectory: workDir
+                )
+                return try await AgentProviderRegistry.shared.runTurn(
+                    turnReq,
+                    onEvent: { [weak self] event in
+                        Task { @MainActor [weak self] in
+                            self?.applyCollabStreamEvent(event, roomId: roomId, messageId: replyMsgId, profileId: profile.id, agyDataDir: dataDir)
+                        }
+                    },
+                    onConfirm: { [weak self] detail in
+                        await MainActor.run {
+                            self?.confirmCollabPermission(agentName: profile.name, host: roomSnapshot.host, cwd: roomSnapshot.cwd, detail: detail) ?? false
+                        }
                     }
-                },
-                onConfirm: { [weak self] detail in
-                    await MainActor.run {
-                        self?.confirmCollabPermission(agentName: profile.name, host: roomSnapshot.host, cwd: roomSnapshot.cwd, detail: detail) ?? false
+                )
+            }
+
+            var finalDataDir = resolvedDataDir
+            let result: ProviderTurnResult
+            do {
+                result = try await executeAttempt(sessionId: existingSessionId, dataDir: resolvedDataDir, promptText: initialPrompt)
+            } catch {
+                // Self-heal stale or cross-dataDir session IDs (e.g. `Session not found [code=-32002]`
+                // after switching Antigravity data source or deleting a session file) by starting a fresh
+                // session preloaded with the room's shared transcript window.
+                let lowerErr = error.localizedDescription.lowercased()
+                let isMissingSession = existingSessionId != nil && (
+                    lowerErr.contains("session not found") ||
+                    lowerErr.contains("-32002") ||
+                    lowerErr.contains("no rollout found") ||
+                    lowerErr.contains("thread not found")
+                )
+                guard isMissingSession else { throw error }
+
+                if let rIdx = collabRooms.firstIndex(where: { $0.id == roomId }) {
+                    collabRooms[rIdx].agentSessionIds.removeValue(forKey: profile.id)
+                    collabRooms[rIdx].agentSessionDataDirs.removeValue(forKey: profile.id)
+                    if let mIdx = collabRooms[rIdx].messages.firstIndex(where: { $0.id == replyMsgId }) {
+                        collabRooms[rIdx].messages[mIdx].text = ""
+                        collabRooms[rIdx].messages[mIdx].status = "正在重建会话"
                     }
                 }
-            )
+                let freshDir = defaultAgyWriteDir(for: roomSnapshot.host)
+                let freshPrompt = CollabPromptBuilder.buildPrompt(
+                    for: profile,
+                    in: roomSnapshot,
+                    participants: participants,
+                    currentInstruction: instruction,
+                    hasExistingSession: false,
+                    lastSeenIndex: 0
+                )
+                finalDataDir = freshDir
+                result = try await executeAttempt(sessionId: nil, dataDir: freshDir, promptText: freshPrompt)
+            }
 
             if let sid = result.sessionId, !sid.isEmpty,
                let rIdx = collabRooms.firstIndex(where: { $0.id == roomId }) {
                 collabRooms[rIdx].agentSessionIds[profile.id] = sid
+                if profile.protocolKind == .agy {
+                    collabRooms[rIdx].agentSessionDataDirs[profile.id] = finalDataDir
+                }
             }
         } catch {
             if let rIdx = collabRooms.firstIndex(where: { $0.id == roomId }),
@@ -485,7 +535,7 @@ extension AppModel {
         }
     }
 
-    private func applyCollabStreamEvent(_ event: ProviderStreamEvent, roomId: UUID, messageId: UUID, profileId: String) {
+    private func applyCollabStreamEvent(_ event: ProviderStreamEvent, roomId: UUID, messageId: UUID, profileId: String, agyDataDir: AgyDataDir) {
         guard let rIdx = collabRooms.firstIndex(where: { $0.id == roomId }),
               let mIdx = collabRooms[rIdx].messages.firstIndex(where: { $0.id == messageId }) else {
             return
@@ -496,6 +546,9 @@ extension AppModel {
         case .session(let sid):
             if !sid.isEmpty {
                 collabRooms[rIdx].agentSessionIds[profileId] = sid
+                if agentProfile(for: profileId)?.protocolKind == .agy {
+                    collabRooms[rIdx].agentSessionDataDirs[profileId] = agyDataDir
+                }
             }
         case .chunk(let delta):
             collabRooms[rIdx].messages[mIdx].text += delta
