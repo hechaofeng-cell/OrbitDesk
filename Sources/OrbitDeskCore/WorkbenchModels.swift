@@ -22,6 +22,12 @@ public struct NoteItem: Identifiable, Hashable, Codable, Sendable {
     public var body: String
     public var createdAt: Date
     public var updatedAt: Date
+    public var appleNoteId: String?
+    public var appleNoteSyncedAt: Date?
+
+    public var isLinkedToAppleNotes: Bool {
+        !(appleNoteId?.isEmpty ?? true)
+    }
 
     public init(
         relativePath: String,
@@ -31,7 +37,9 @@ public struct NoteItem: Identifiable, Hashable, Codable, Sendable {
         pinned: Bool = false,
         body: String = "",
         createdAt: Date = Date(),
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        appleNoteId: String? = nil,
+        appleNoteSyncedAt: Date? = nil
     ) {
         self.relativePath = relativePath
         self.title = title
@@ -41,6 +49,8 @@ public struct NoteItem: Identifiable, Hashable, Codable, Sendable {
         self.body = body
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.appleNoteId = appleNoteId
+        self.appleNoteSyncedAt = appleNoteSyncedAt
     }
 
     public var excerpt: String {

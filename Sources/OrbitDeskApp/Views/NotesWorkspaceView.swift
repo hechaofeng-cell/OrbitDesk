@@ -7,6 +7,8 @@ struct NotesSidebarContent: View {
 
     var body: some View {
         @Bindable var model = model
+        @Bindable var appleNotes = model.appleNotes
+        let linkedCount = appleNotes.linkedNoteCount(in: model.notes)
 
         VStack(spacing: 0) {
             VStack(spacing: 6) {
@@ -33,6 +35,58 @@ struct NotesSidebarContent: View {
                     .pointingHandCursor()
                 }
                 .buttonStyle(.plain)
+
+                // Apple Notes opt-in import & linked-notes sync bar
+                HStack(spacing: 6) {
+                    Button {
+                        appleNotes.showImportSheet = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "square.and.arrow.down")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(MacTheme.editAmber)
+                            Text("导入备忘录…")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(MacTheme.textSecondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(MacTheme.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .macHover(cornerRadius: 6)
+                        .pointingHandCursor()
+                    }
+                    .buttonStyle(.plain)
+                    .help("从 Apple 备忘录导入笔记（可选保持双向同步或存为独立本地笔记）")
+
+                    if linkedCount > 0 {
+                        Button {
+                            Task { await appleNotes.syncAllLinkedNotes(model: model) }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if appleNotes.isBusy {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .scaleEffect(0.75)
+                                } else {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                }
+                                Text("同步 \(linkedCount)")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundStyle(MacTheme.editAmber)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(MacTheme.editAmber.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .pointingHandCursor()
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(appleNotes.isBusy)
+                        .help("与 Apple 备忘录双向同步全部 \(linkedCount) 篇已关联笔记")
+                    }
+
+                    Spacer(minLength: 0)
+                }
 
                 // Search bar
                 HStack(spacing: 6) {
@@ -88,6 +142,12 @@ struct NotesSidebarContent: View {
                                             .font(.system(size: 9.5))
                                             .foregroundStyle(MacTheme.editAmber)
                                     }
+                                    if note.isLinkedToAppleNotes {
+                                        Image(systemName: "note.text")
+                                            .font(.system(size: 9.5, weight: .medium))
+                                            .foregroundStyle(MacTheme.editAmber)
+                                            .help("已与 Apple 备忘录双向关联")
+                                    }
                                     Text(note.title)
                                         .font(.system(size: 13, weight: selected ? .semibold : .medium))
                                         .foregroundStyle(MacTheme.textPrimary)
@@ -140,6 +200,25 @@ struct NotesSidebarContent: View {
                             Button("引用到 Agent 对话") {
                                 model.sendNoteToAgent(note)
                             }
+                            Divider()
+                            if note.isLinkedToAppleNotes {
+                                Button("立即与 Apple 备忘录双向同步") {
+                                    Task { await model.appleNotes.syncNote(note, model: model) }
+                                }
+                                if let appleId = note.appleNoteId {
+                                    Button("在 Apple 备忘录中打开") {
+                                        model.appleNotes.openInAppleNotes(noteId: appleId, model: model)
+                                    }
+                                }
+                                Button("取消关联备忘录（保留原稿）") {
+                                    model.appleNotes.unlinkNote(note, model: model)
+                                }
+                            } else {
+                                Button("关联到 Apple 备忘录（双向同步）") {
+                                    Task { await model.appleNotes.linkNote(note, model: model) }
+                                }
+                            }
+                            Divider()
                             Button("在访达中显示") {
                                 model.revealNoteInFinder(note)
                             }
@@ -162,6 +241,10 @@ struct NotesSidebarContent: View {
                 }
                 .padding(8)
             }
+        }
+        .sheet(isPresented: $appleNotes.showImportSheet) {
+            AppleNotesImportSheet()
+                .environment(model)
         }
     }
 
@@ -275,6 +358,77 @@ struct NotesDetailView: View {
 
                             Spacer()
 
+                            if model.appleNotes.isSyncing(note.relativePath) {
+                                HStack(spacing: 4) {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .scaleEffect(0.75)
+                                    Text("同步备忘录…")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(MacTheme.editAmber)
+                                }
+                            } else if note.isLinkedToAppleNotes {
+                                Menu {
+                                    Button {
+                                        if isDirty { saveCurrentNote(note) }
+                                        let target = model.notes.first(where: { $0.relativePath == note.relativePath }) ?? note
+                                        Task { await model.appleNotes.syncNote(target, model: model) }
+                                    } label: {
+                                        Label("立即双向同步", systemImage: "arrow.triangle.2.circlepath")
+                                    }
+                                    if let appleId = note.appleNoteId {
+                                        Button {
+                                            model.appleNotes.openInAppleNotes(noteId: appleId, model: model)
+                                        } label: {
+                                            Label("在 Apple 备忘录中打开", systemImage: "arrow.up.forward.app")
+                                        }
+                                    }
+                                    Divider()
+                                    Button {
+                                        model.appleNotes.unlinkNote(note, model: model)
+                                    } label: {
+                                        Label("取消关联（保留备忘录原稿）", systemImage: "link.badge.minus")
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "note.text")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                        Text("已关联备忘录")
+                                            .font(.system(size: 11, weight: .medium))
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 8.5, weight: .semibold))
+                                    }
+                                    .foregroundStyle(MacTheme.editAmber)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(MacTheme.editAmber.opacity(0.11), in: Capsule())
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                                .help("此笔记已与 Apple 备忘录「OrbitDesk」文件夹双向关联")
+                            } else {
+                                Button {
+                                    if isDirty { saveCurrentNote(note) }
+                                    let target = model.notes.first(where: { $0.relativePath == note.relativePath }) ?? note
+                                    Task { await model.appleNotes.linkNote(target, model: model) }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "note.text.badge.plus")
+                                            .font(.system(size: 10.5))
+                                        Text("关联备忘录")
+                                            .font(.system(size: 11))
+                                    }
+                                    .foregroundStyle(MacTheme.textSecondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(MacTheme.subtleFill, in: Capsule())
+                                    .macHover(cornerRadius: 10)
+                                    .pointingHandCursor()
+                                }
+                                .buttonStyle(.plain)
+                                .help("将此笔记同步到 Apple 备忘录「OrbitDesk」文件夹，实现双向关联（不勾选则仅保存在 OrbitDesk）")
+                            }
+
                             Button {
                                 draftPinned.toggle()
                                 isDirty = true
@@ -327,6 +481,11 @@ struct NotesDetailView: View {
             .onChange(of: note.relativePath) { _, _ in
                 syncDraft(from: note)
             }
+            .onChange(of: note.appleNoteSyncedAt) { _, _ in
+                if !isDirty && loadedPath == note.relativePath && (draftTitle != note.title || draftBody != note.body) {
+                    syncDraft(from: note)
+                }
+            }
             .onChange(of: model.saveTriggerCount) { _, _ in
                 guard model.activeMode == .notes else { return }
                 saveCurrentNote(note)
@@ -338,14 +497,22 @@ struct NotesDetailView: View {
                     .foregroundStyle(MacTheme.textTertiary)
                 Text("本地 Markdown 知识笔记")
                     .font(.system(size: 17, weight: .semibold))
-                Text("支持双向链接 [[笔记名]]、实时大纲、标签检索与一键发给 Agent")
+                Text("支持双向链接 [[笔记名]]、实时大纲、按篇关联 Apple 备忘录与一键发给 Agent")
                     .font(.system(size: 13))
                     .foregroundStyle(MacTheme.textSecondary)
-                Button("新建第一篇笔记") {
-                    _ = model.createNewNote()
+                HStack(spacing: 10) {
+                    Button("新建第一篇笔记") {
+                        _ = model.createNewNote()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .pointingHandCursor()
+
+                    Button("从 Apple 备忘录导入…") {
+                        model.appleNotes.showImportSheet = true
+                    }
+                    .buttonStyle(.bordered)
+                    .pointingHandCursor()
                 }
-                .buttonStyle(.borderedProminent)
-                .pointingHandCursor()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(MacTheme.canvasBackground)
@@ -536,5 +703,191 @@ struct NotesDetailView: View {
             }
         }
         return out
+    }
+}
+
+// MARK: - Apple Notes Importer Sheet
+
+private struct AppleNotesImportSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var items: [RemoteAppleNoteSummary] = []
+    @State private var searchText: String = ""
+    @State private var keepSynced: Bool = true
+    @State private var isLoading: Bool = true
+    @State private var loadError: String = ""
+    @State private var importingId: String?
+
+    private var filtered: [RemoteAppleNoteSummary] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return items }
+        return items.filter {
+            $0.name.lowercased().contains(q) || $0.folderName.lowercased().contains(q)
+        }
+    }
+
+    private var linkedIds: Set<String> {
+        Set(model.notes.compactMap(\.appleNoteId))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("从 Apple 备忘录导入", systemImage: "note.text")
+                    .font(.system(size: 15.5, weight: .semibold))
+                Spacer()
+                Button {
+                    Task { await reloadList() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .disabled(isLoading)
+                .pointingHandCursor(!isLoading)
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MacTheme.textTertiary)
+                TextField("搜索备忘录标题或文件夹…", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(MacTheme.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            Toggle("导入后与 Apple 备忘录保持双向同步（取消勾选则仅存为 OrbitDesk 独立笔记）", isOn: $keepSynced)
+                .font(.system(size: 12))
+                .toggleStyle(.checkbox)
+
+            Divider().opacity(0.5)
+
+            if isLoading {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在读取 Apple 备忘录列表…")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MacTheme.textSecondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !loadError.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "lock.shield")
+                        .font(.system(size: 24))
+                        .foregroundStyle(MacTheme.editAmber)
+                    Text(loadError)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(MacTheme.textSecondary)
+                        .multilineTextAlignment(.center)
+                    Button("前往系统设置 → 自动化…") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if filtered.isEmpty {
+                Text(items.isEmpty ? "Apple 备忘录中暂无可导入的笔记" : "无匹配结果")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(MacTheme.textTertiary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(filtered) { item in
+                            let alreadyLinked = linkedIds.contains(item.id)
+                            HStack(spacing: 8) {
+                                Image(systemName: item.isLocked ? "lock.fill" : "note.text")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(item.isLocked ? MacTheme.textTertiary : MacTheme.editAmber)
+                                    .frame(width: 16)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(item.name)
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .foregroundStyle(item.isLocked ? MacTheme.textTertiary : MacTheme.textPrimary)
+                                            .lineLimit(1)
+                                        if alreadyLinked {
+                                            Text("已关联")
+                                                .font(.system(size: 9.5, weight: .medium))
+                                                .foregroundStyle(MacTheme.connectedGreen)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(MacTheme.connectedGreen.opacity(0.12), in: Capsule())
+                                        }
+                                    }
+                                    HStack(spacing: 6) {
+                                        if !item.folderName.isEmpty {
+                                            Text(item.folderName)
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(MacTheme.textTertiary)
+                                        }
+                                        Text("· \(MacTheme.relativeDate(item.modifiedAt.timeIntervalSince1970 * 1000))")
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(MacTheme.textTertiary)
+                                    }
+                                }
+
+                                Spacer(minLength: 6)
+
+                                if item.isLocked {
+                                    Text("已上锁")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(MacTheme.textTertiary)
+                                } else {
+                                    Button(alreadyLinked && keepSynced ? "定位并同步" : "导入") {
+                                        importingId = item.id
+                                        Task {
+                                            await model.appleNotes.importAppleNote(item, keepSynced: keepSynced, model: model)
+                                            importingId = nil
+                                            dismiss()
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(importingId != nil)
+                                    .pointingHandCursor(importingId == nil)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(MacTheme.controlSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(MacTheme.hairline.opacity(0.7), lineWidth: 0.6))
+                        }
+                    }
+                }
+            }
+
+            HStack {
+                Text("仅操作你手动勾选的笔记，不影响其他备忘录")
+                    .font(.system(size: 11))
+                    .foregroundStyle(MacTheme.textTertiary)
+                Spacer()
+                Button("关闭") { dismiss() }
+            }
+        }
+        .padding(18)
+        .frame(width: 500, height: 440)
+        .task {
+            await reloadList()
+        }
+    }
+
+    private func reloadList() async {
+        isLoading = true
+        loadError = ""
+        do {
+            items = try await model.appleNotes.fetchImportableNotes()
+        } catch {
+            loadError = error.localizedDescription
+        }
+        isLoading = false
     }
 }

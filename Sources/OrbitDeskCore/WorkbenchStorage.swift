@@ -47,6 +47,8 @@ public enum WorkbenchStorage {
         var pinned = false
         var createdAt = fallbackDate
         var updatedAt = fallbackDate
+        var appleNoteId: String? = nil
+        var appleNoteSyncedAt: Date? = nil
         var body = raw
 
         let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
@@ -78,6 +80,10 @@ public enum WorkbenchStorage {
                     if let d = parseDate(val) { createdAt = d }
                 case "updated", "updatedat", "updated_at":
                     if let d = parseDate(val) { updatedAt = d }
+                case "applenoteid", "apple_note_id":
+                    if !val.isEmpty { appleNoteId = val }
+                case "applenotesyncedat", "apple_note_synced_at":
+                    if let d = parseDate(val) { appleNoteSyncedAt = d }
                 default:
                     break
                 }
@@ -92,7 +98,9 @@ public enum WorkbenchStorage {
             pinned: pinned,
             body: body,
             createdAt: createdAt,
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            appleNoteId: appleNoteId,
+            appleNoteSyncedAt: appleNoteSyncedAt
         )
     }
 
@@ -101,13 +109,23 @@ public enum WorkbenchStorage {
         let tagList = note.tags.map { "\"\($0.replacingOccurrences(of: "\"", with: "\\\""))\"" }.joined(separator: ", ")
         let createdStr = formatISO(note.createdAt)
         let updatedStr = formatISO(note.updatedAt)
+        var headerLines = [
+            "title: \"\(escapedTitle)\"",
+            "tags: [\(tagList)]",
+            "pinned: \(note.pinned ? "true" : "false")",
+            "createdAt: \"\(createdStr)\"",
+            "updatedAt: \"\(updatedStr)\""
+        ]
+        if let appleNoteId = note.appleNoteId, !appleNoteId.isEmpty {
+            let escapedId = appleNoteId.replacingOccurrences(of: "\"", with: "\\\"")
+            headerLines.append("appleNoteId: \"\(escapedId)\"")
+        }
+        if let syncedAt = note.appleNoteSyncedAt {
+            headerLines.append("appleNoteSyncedAt: \"\(formatISO(syncedAt))\"")
+        }
         return """
         ---
-        title: "\(escapedTitle)"
-        tags: [\(tagList)]
-        pinned: \(note.pinned ? "true" : "false")
-        createdAt: "\(createdStr)"
-        updatedAt: "\(updatedStr)"
+        \(headerLines.joined(separator: "\n"))
         ---
 
         \(note.body)
@@ -157,14 +175,16 @@ public enum WorkbenchStorage {
         return notes
     }
 
-    public static func saveNote(_ note: NoteItem, workspacePath: String) throws -> NoteItem {
+    public static func saveNote(_ note: NoteItem, workspacePath: String, preserveUpdatedAt: Bool = false) throws -> NoteItem {
         try ensureWorkspaceDirectories(at: workspacePath)
         let notesRoot = (workspacePath as NSString).appendingPathComponent("notes")
         let targetURL = try safeSubpath(baseDir: notesRoot, relPath: note.relativePath)
         try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
         var updated = note
-        updated.updatedAt = Date()
+        if !preserveUpdatedAt {
+            updated.updatedAt = Date()
+        }
         let content = serializeMarkdownNote(updated)
         try atomicWrite(Data(content.utf8), to: targetURL)
         return updated

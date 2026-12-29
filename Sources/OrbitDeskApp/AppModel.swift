@@ -192,6 +192,7 @@ final class AppModel {
     var saveTriggerCount: Int = 0
 
     // Lightweight Native Notes & Todos state (backed by ~/Documents/OrbitDesk)
+    let appleNotes = AppleNotesSync()
     var notes: [NoteItem] = []
     var selectedNotePath: String?
     var noteFilterText: String = ""
@@ -391,8 +392,39 @@ final class AppModel {
                 notes.insert(saved, at: 0)
             }
             sortNotes()
+            if saved.isLinkedToAppleNotes {
+                appleNotes.scheduleSyncIfLinked(for: saved, model: self)
+            }
         } catch {
             globalError = "保存笔记失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// Saves a note updated by Apple Notes sync without triggering an immediate echo sync loop.
+    func persistSyncedNote(_ note: NoteItem) {
+        do {
+            let saved = try WorkbenchStorage.saveNote(note, workspacePath: preferences.workspaceDirectory, preserveUpdatedAt: true)
+            if let idx = notes.firstIndex(where: { $0.relativePath == saved.relativePath }) {
+                notes[idx] = saved
+            } else {
+                notes.insert(saved, at: 0)
+            }
+            sortNotes()
+        } catch {
+            globalError = "保存同步笔记失败：\(error.localizedDescription)"
+        }
+    }
+
+    func createConflictBackupNote(baseTitle: String, folder: String, body: String, tags: [String]) {
+        do {
+            var copy = try WorkbenchStorage.createNote(title: baseTitle, folder: folder, workspacePath: preferences.workspaceDirectory)
+            copy.body = body
+            copy.tags = tags
+            let saved = try WorkbenchStorage.saveNote(copy, workspacePath: preferences.workspaceDirectory)
+            notes.insert(saved, at: 0)
+            sortNotes()
+        } catch {
+            globalError = "保存冲突副本失败：\(error.localizedDescription)"
         }
     }
 
@@ -400,7 +432,8 @@ final class AppModel {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "删除笔记「\(note.title)」？"
-        alert.informativeText = "将从 \(preferences.workspaceDirectory)/notes/\(note.relativePath) 移除此 Markdown 文件。"
+        let appleNotice = note.isLinkedToAppleNotes ? "\n\n注意：仅删除 OrbitDesk 本地 Markdown 文件，不会删除 Apple 备忘录中的原稿。" : ""
+        alert.informativeText = "将从 \(preferences.workspaceDirectory)/notes/\(note.relativePath) 移除此 Markdown 文件。\(appleNotice)"
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: "删除")
         guard alert.runModal() == .alertSecondButtonReturn else { return }

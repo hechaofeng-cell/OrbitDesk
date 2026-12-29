@@ -67,6 +67,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
   <true/>
   <key>NSRemindersFullAccessUsageDescription</key>
   <string>将待办与苹果提醒事项中的 OrbitDesk 专用清单双向同步。</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>OrbitDesk 需要访问 Apple 备忘录，以实现你手动勾选的笔记与备忘录「OrbitDesk」文件夹的双向同步及导入。</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>OrbitDesk 需要通过 SSH 连接你选定的局域网主机，读取项目和对话，并运行远程 Agent。</string>
   <key>NSPrincipalClass</key>
