@@ -1,0 +1,64 @@
+# DeskSill Agent（原生 macOS 版）
+
+基于 **SwiftUI + AppKit + PDFKit + QuickLook + WKWebView** 从零重构的纯原生 macOS 多智能体桌面工作台（成品 `.app` 约 **13 MB**、**零外部 Swift 依赖**，彻底告别 Electron）。
+
+灵感源自开源桌面工作台 [DeskSill](https://github.com/mmmmiss/DeskSill)，在此基础上围绕 **本机 + SSH 远端 Agent 工作流**、**同窗口多智能体协作** 与 **文档联调检查器** 做了彻底的原生化重构。
+
+## 核心特性
+
+- **纯原生 macOS 体验**
+  - `NavigationSplitView` 原生毛玻璃侧栏、Unified Toolbar、MenuBarExtra 菜单栏常驻、标准 macOS 快捷键（`⌘N`、`⇧⌘G`、`⌘O`、`⌘S`、`⌘K`、`⌘\`、`⌘⇧E`、`⇧⌘R`、`⌘R`、`⌘,`）。
+  - 简洁单行项目树：默认隐藏已删除的本机旧目录记录，悬停/右键可定位或拷贝完整路径。
+- **统一管理本机与 SSH 远端 Agent（Codex & Antigravity）**
+  - 同时接入 `codex app-server` 与 `agy acp`（JSON-RPC 2.0），Antigravity 支持切换「全部 / 桌面端 / CLI」数据源，并在连接 SSH 时自动识别远端目录与授权状态。
+  - **SWR 本地磁盘缓存 + 常驻 RPC 连接池**：会话列表与模型目录自动缓存至 `Application Support/DeskSill Agent/cache/`，冷启动秒开、超期后台静默刷新；常驻 `PersistentAgentPool`（空闲 4 分钟自动回收、断线透明重连）配合 `-oGSSAPIAuthentication=no` 与远端二进制路径缓存，大幅缩短本机与 SSH 响应延迟。
+  - **可靠删除与清晰诊断**：批量删除复用单一 RPC 连接，完整保留错误码、stderr 与多端写锁提示，避免旧刷新回写已删项。
+- **4 档原生权限浮层（对话 & 协作室通用）**
+  - 采用圆角 `.popover` 卡片呈现 4 档权限，并精确映射到底层协议：
+    1. **只读规划**：Codex `read-only` / Antigravity `plan`
+    2. **请求批准**：Codex `workspace-write + on-request (user)` / Antigravity `default + --sandbox`
+    3. **自动批准**：Codex `workspace-write + on-request (auto_review)` / Antigravity `auto + --sandbox`
+    4. **完全访问**（高危红棕色警示）：Codex `danger-full-access + never` / Antigravity 无 `--sandbox` + `--dangerously-skip-permissions`
+- **同窗口多智能体协作室（「协作」Tab，`⌥2`）**
+  - 统一群聊时间线，支持 `@Codex`、`@Antigravity`、`@All` 及自定义智能体 `@handle` 实时补全；支持**顺序接力**（前一位回复自动喂给下一位）、**并行发言**与消息卡片一键「交给 `@xxx` 接力」。
+  - **原生支持 SSH 远端协作**：可在协作室直接浏览并绑定远端 SSH 项目子目录，与右侧文件树和文档编辑器联动；内置防并发写冲突保护（多人同时发言自动降级只读）。
+- **可插拔外部智能体接口（设置 → 智能体与插件）**
+  - 开放统一 `AgentProviderAdapter` 协议与 `plugins.json`（`0600` 权限），内置 4 类快捷模板：
+    - **OpenAI 兼容 HTTP API**（SSE 流式，开箱支持本机 Ollama、DeepSeek、OpenRouter、自定义网关，并可直接加入 SSH 协作室参与讨论）
+    - **通用 ACP 协议 CLI**（支持本机与可选远端 SSH 执行）
+    - **通用命令行 CLI**（支持 `{{prompt}}` / `{{cwd}}` 或 stdin 流式输入，支持可选远端 SSH 执行）
+- **原生文档检查器 + 轻量化知识笔记与待办**
+  - 右侧可拖拽 `HSplitView` 多标签文档检查器（单聊与协作室共享），支持目录树、Markdown 实时编辑/分段、代码语法高亮、原生 **PDFKit** 批注、Quick Look 与离线沙箱 `.docx` 编辑器，以及文件版本冲突保护。
+  - 内置本地 Markdown 知识笔记、待办清单与原生全量 ZIP 备份（`⇧⌘B`）。
+
+## 环境要求
+
+- macOS 14.0+（Apple Silicon / arm64）
+- Swift 6.0+ / Xcode Command Line Tools
+- 按需安装本机或远端 CLI：`codex`、`agy`（或通过「设置 → 智能体与插件」接入任意 OpenAI 兼容 API / CLI）
+
+## 构建、测试与安装
+
+```sh
+# 1. 运行全部单元测试（6 个测试套件，31 项用例）
+swift test
+
+# 2. 直接运行调试版
+swift run DeskSillAgent
+
+# 3. 打包并 ad-hoc 签名原生 Release .app（默认输出至 /tmp，可指定目标目录）
+chmod +x scripts/build-app.sh
+./scripts/build-app.sh ~/Applications
+```
+
+> 离线 Word 编辑器资源 `Sources/DeskSillApp/Resources/word-editor.html` 与应用图标 `assets/AppIcon.icns` 已内置在仓库中，克隆后无需 Node 环境即可直接编译打包。
+
+## 架构概览
+
+- `Sources/DeskSillCore/`：协议与核心引擎（`AgentSession`、`PersistentAgentPool`、`ThreadCacheStore`、`SSHConfig`、`RemoteManager`、`AntigravityCleaner`、`AgentPlugin`、`ProviderRunners`、`CollaborationModels`、`ProjectFileService`、`WorkbenchStorage`）
+- `Sources/DeskSillApp/`：纯原生 SwiftUI + AppKit 界面与 `@Observable` 状态层（`AppModel`、`SidebarView`、`ConversationView`、`CollaborationWorkspaceView`、`ComposerView`、`InspectorView`、`SettingsView` 等）
+- `Tests/DeskSillCoreTests/`：Swift Testing 自动化测试套件
+
+## License
+
+MIT
