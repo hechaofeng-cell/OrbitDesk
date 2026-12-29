@@ -14,6 +14,7 @@ struct CommandPaletteItem: Identifiable {
 
 struct CommandPaletteOverlay: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openSettings) private var openSettings
 
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
@@ -312,6 +313,13 @@ struct CommandPaletteOverlay: View {
             title: "导出工作区全量 ZIP 备份…", subtitle: model.preferences.workspaceDirectory.abbreviatedHomePath, shortcut: "⇧⌘B"
         ) {
             model.exportWorkspaceZipBackup()
+        })
+
+        list.append(CommandPaletteItem(
+            id: "act-open-settings", category: "操作", icon: "gearshape", iconColor: MacTheme.textSecondary,
+            title: "打开设置…", subtitle: "外观、本地数据目录、智能体与插件、CLI 环境", shortcut: "⌘,"
+        ) {
+            openSettings()
         })
 
         // 2. Mode & Agent switching

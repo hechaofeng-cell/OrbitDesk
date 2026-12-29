@@ -223,6 +223,11 @@ struct OrbitDeskApp: App {
                 model.showRemoteSheet = true
             }
 
+            SettingsLink {
+                Text("打开设置…")
+            }
+            .keyboardShortcut(",", modifiers: .command)
+
             if !model.connections.isEmpty {
                 Divider()
                 ForEach(Array(model.connections.values).sorted(by: { $0.host < $1.host })) { info in

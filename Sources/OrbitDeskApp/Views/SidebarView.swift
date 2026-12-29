@@ -25,16 +25,48 @@ struct SidebarView: View {
             .padding(.top, 8)
             .padding(.bottom, 8)
 
-            switch model.activeMode {
-            case .agent:
-                agentSidebarContent(activeWs: activeWs)
-            case .collab:
-                CollabSidebarContent()
-            case .notes:
-                NotesSidebarContent()
-            case .todos:
-                TodosSidebarContent()
+            Group {
+                switch model.activeMode {
+                case .agent:
+                    agentSidebarContent(activeWs: activeWs)
+                case .collab:
+                    CollabSidebarContent()
+                case .notes:
+                    NotesSidebarContent()
+                case .todos:
+                    TodosSidebarContent()
+                }
             }
+            .frame(maxHeight: .infinity)
+
+            Divider().opacity(0.45)
+
+            HStack(spacing: 4) {
+                SettingsLink {
+                    HStack(spacing: 8) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(MacTheme.textSecondary)
+                            .frame(width: 16)
+                        Text("设置")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(MacTheme.textPrimary)
+                        Spacer(minLength: 4)
+                        Text("⌘,")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(MacTheme.textTertiary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                    .macHover(cornerRadius: 7)
+                    .pointingHandCursor()
+                }
+                .buttonStyle(.plain)
+                .help("打开 OrbitDesk 设置 (⌘,)")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
         }
     }
 
