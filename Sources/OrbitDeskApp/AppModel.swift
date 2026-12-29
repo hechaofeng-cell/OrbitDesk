@@ -478,6 +478,18 @@ final class AppModel {
         let snippet = "参考笔记「\(note.title)」：\n\n\(note.body)\n\n"
         let combined = chat.draft + (chat.draft.isEmpty ? "" : "\n") + snippet
         chat.draft = String(combined.prefix(32_000))
+
+        // Also attach any local images referenced in the note so remote/local agents can see them directly!
+        let imageRefs = WorkbenchStorage.extractReferencedImagePaths(from: note.body)
+        for ref in imageRefs.prefix(6) {
+            if let imgURL = WorkbenchStorage.resolveNoteImageURL(
+                ref,
+                workspacePath: preferences.workspaceDirectory,
+                noteRelativePath: note.relativePath
+            ), let att = try? PromptAttachmentLoader.load(from: imgURL) {
+                chat.pendingAttachments.append(att)
+            }
+        }
         activeMode = .agent
     }
 

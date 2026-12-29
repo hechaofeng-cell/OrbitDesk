@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import OrbitDeskCore
@@ -120,5 +121,52 @@ struct AppleNotesCodecTests {
         #expect(parsedLinked.isLinkedToAppleNotes == true)
         #expect(parsedLinked.appleNoteId == "x-coredata://1234/ICNote/p42")
         #expect(parsedLinked.appleNoteSyncedAt != nil)
+    }
+
+    @Test("Saves note images to workspace assets, resolves safely, and embeds them into Apple Notes HTML")
+    @MainActor
+    func noteImagesStorageAndAppleNotesEmbedding() throws {
+        let wsDir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("orbitdesk-note-img-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: wsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: wsDir) }
+
+        let img = NSImage(size: NSSize(width: 24, height: 24))
+        img.lockFocus()
+        NSColor.systemPurple.setFill()
+        NSBezierPath.fill(NSRect(x: 0, y: 0, width: 24, height: 24))
+        img.unlockFocus()
+
+        let saved = try WorkbenchStorage.saveNoteImage(img, suggestedName: "实验图", workspacePath: wsDir.path)
+        #expect(saved.relativePath.hasPrefix("assets/"))
+        #expect(saved.relativePath.hasSuffix(".png"))
+
+        let resolved = WorkbenchStorage.resolveNoteImageURL(saved.relativePath, workspacePath: wsDir.path)
+        #expect(resolved != nil)
+        #expect(FileManager.default.fileExists(atPath: resolved!.path))
+
+        // Path traversal must be rejected
+        let escaped = WorkbenchStorage.resolveNoteImageURL("../../etc/passwd", workspacePath: wsDir.path)
+        #expect(escaped == nil)
+
+        let md = """
+        实验对比：
+
+        ![实验图](\(saved.relativePath))
+        ![在线图](https://example.com/chart.png)
+        """
+        let refs = WorkbenchStorage.extractReferencedImagePaths(from: md)
+        #expect(refs == [saved.relativePath, "https://example.com/chart.png"])
+
+        let html = AppleNotesCodec.markdownToAppleNotesHTML(
+            title: "图文笔记",
+            body: md,
+            assetBaseDirectory: wsDir.path
+        )
+        #expect(html.contains("<img src=\"data:image/png;base64,"))
+        #expect(html.contains("<img src=\"https://example.com/chart.png\""))
+
+        let pulled = AppleNotesCodec.appleNotesHTMLToMarkdown(html: html, fallbackTitle: "图文笔记")
+        #expect(pulled.body.contains("![在线图](https://example.com/chart.png)"))
     }
 }

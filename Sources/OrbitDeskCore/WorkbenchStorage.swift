@@ -1,6 +1,7 @@
+import AppKit
 import Foundation
 
-/// Pure local-first storage for Markdown Notes (`notes/*.md`), Todos (`todos.json`), and native ZIP Backup.
+/// Pure local-first storage for Markdown Notes (`notes/*.md`), Note Images (`assets/*`), Todos (`todos.json`), and native ZIP Backup.
 public enum WorkbenchStorage {
     private static func formatISO(_ date: Date) -> String {
         let f = ISO8601DateFormatter()
@@ -17,8 +18,10 @@ public enum WorkbenchStorage {
     public static func ensureWorkspaceDirectories(at workspacePath: String) throws {
         let fm = FileManager.default
         let notesDir = (workspacePath as NSString).appendingPathComponent("notes")
+        let assetsDir = (workspacePath as NSString).appendingPathComponent("assets")
         try fm.createDirectory(atPath: workspacePath, withIntermediateDirectories: true)
         try fm.createDirectory(atPath: notesDir, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: assetsDir, withIntermediateDirectories: true)
     }
 
     public static func sanitizeFileName(_ name: String) -> String {
@@ -223,6 +226,152 @@ public enum WorkbenchStorage {
         if FileManager.default.fileExists(atPath: targetURL.path) {
             try FileManager.default.removeItem(at: targetURL)
         }
+    }
+
+    // MARK: - Note Image Assets (`assets/*`)
+
+    private static let supportedImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "tif", "tiff", "bmp"
+    ]
+
+    /// Copies or normalizes a local image file into `<workspacePath>/assets/` and returns its portable relative path (`assets/...`).
+    @MainActor
+    public static func saveNoteImage(from sourceURL: URL, workspacePath: String) throws -> (relativePath: String, altText: String) {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: sourceURL.path, isDirectory: &isDir), !isDir.boolValue else {
+            throw CoreError("找不到图片文件：\(sourceURL.lastPathComponent)")
+        }
+        let ext = sourceURL.pathExtension.lowercased()
+        guard supportedImageExtensions.contains(ext) else {
+            throw CoreError("「\(sourceURL.lastPathComponent)」不是支持的图片格式（支持 PNG / JPG / WebP / GIF / HEIC）。")
+        }
+        let attrs = try FileManager.default.attributesOfItem(atPath: sourceURL.path)
+        let sizeBytes = (attrs[.size] as? NSNumber)?.intValue ?? 0
+        guard sizeBytes <= PromptAttachmentLoader.maxImageFileBytes else {
+            throw CoreError("图片体积超过 50 MB，请压缩后再插入。")
+        }
+
+        try ensureWorkspaceDirectories(at: workspacePath)
+        let stem = sanitizeFileName(sourceURL.deletingPathExtension().lastPathComponent)
+        let stamp = imageTimestampPrefix()
+
+        let webSafeDirectly: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
+        if webSafeDirectly.contains(ext) {
+            let fileName = "\(stamp)-\(stem).\(ext)"
+            let relPath = "assets/\(fileName)"
+            let destURL = try safeSubpath(baseDir: workspacePath, relPath: relPath)
+            let data = try Data(contentsOf: sourceURL)
+            try atomicWrite(data, to: destURL)
+            return (relPath, stem)
+        }
+
+        guard let img = NSImage(contentsOf: sourceURL) else {
+            throw CoreError("无法读取图片「\(sourceURL.lastPathComponent)」。")
+        }
+        return try saveNoteImage(img, suggestedName: stem, workspacePath: workspacePath)
+    }
+
+    /// Saves a pasted/captured `NSImage` into `<workspacePath>/assets/` and returns its portable relative path (`assets/...`).
+    @MainActor
+    public static func saveNoteImage(_ image: NSImage, suggestedName: String = "截图", workspacePath: String) throws -> (relativePath: String, altText: String) {
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            throw CoreError("无法编码剪贴板图片。")
+        }
+        try ensureWorkspaceDirectories(at: workspacePath)
+
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        rep.size = NSSize(width: cgImage.width, height: cgImage.height)
+
+        let data: Data
+        let ext: String
+        if let png = rep.representation(using: .png, properties: [:]), png.count <= 2_500_000 {
+            data = png
+            ext = "png"
+        } else if let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.88]) {
+            data = jpg
+            ext = "jpg"
+        } else if let png = rep.representation(using: .png, properties: [:]) {
+            data = png
+            ext = "png"
+        } else {
+            throw CoreError("图片保存编码失败。")
+        }
+
+        let stem = sanitizeFileName(suggestedName)
+        let fileName = "\(imageTimestampPrefix())-\(stem).\(ext)"
+        let relPath = "assets/\(fileName)"
+        let destURL = try safeSubpath(baseDir: workspacePath, relPath: relPath)
+        try atomicWrite(data, to: destURL)
+        return (relPath, stem)
+    }
+
+    /// Resolves a Markdown image target (e.g. `assets/foo.png`, `../assets/foo.png`, or local path) to a local file URL.
+    public static func resolveNoteImageURL(_ rawSource: String, workspacePath: String, noteRelativePath: String? = nil) -> URL? {
+        let trimmed = rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return nil
+        }
+
+        let cleaned = trimmed.removingPercentEncoding ?? trimmed
+        let fm = FileManager.default
+
+        if cleaned.hasPrefix("file://"), let fileURL = URL(string: trimmed), fm.fileExists(atPath: fileURL.path) {
+            return fileURL
+        }
+        if cleaned.hasPrefix("/") {
+            return fm.fileExists(atPath: cleaned) ? URL(fileURLWithPath: cleaned) : nil
+        }
+
+        // 1. Direct relative to workspace root (`assets/xxx.png`)
+        if let direct = try? safeSubpath(baseDir: workspacePath, relPath: cleaned),
+           fm.fileExists(atPath: direct.path) {
+            return direct
+        }
+
+        // 2. Relative to the note's directory inside `<workspace>/notes/...` (handles `../assets/xxx.png` too)
+        let notesRoot = (workspacePath as NSString).appendingPathComponent("notes")
+        let noteDir: URL
+        if let noteRelativePath, !noteRelativePath.isEmpty {
+            noteDir = URL(fileURLWithPath: notesRoot).appendingPathComponent(noteRelativePath).deletingLastPathComponent()
+        } else {
+            noteDir = URL(fileURLWithPath: notesRoot)
+        }
+        let resolved = noteDir.appendingPathComponent(cleaned).standardizedFileURL
+        let wsCanon = URL(fileURLWithPath: workspacePath).standardizedFileURL.path
+        if (resolved.path == wsCanon || resolved.path.hasPrefix(wsCanon + "/")),
+           fm.fileExists(atPath: resolved.path) {
+            return resolved
+        }
+
+        return nil
+    }
+
+    /// Extracts local image paths referenced via `![alt](path)` in Markdown.
+    public static func extractReferencedImagePaths(from markdown: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: #"!\[[^\]]*\]\(([^\)\s]+)(?:\s+"[^"]*")?\)"#) else {
+            return []
+        }
+        let ns = markdown as NSString
+        let matches = regex.matches(in: markdown, range: NSRange(location: 0, length: ns.length))
+        var seen = Set<String>()
+        var out: [String] = []
+        for m in matches {
+            let path = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !path.isEmpty && !seen.contains(path) {
+                seen.insert(path)
+                out.append(path)
+            }
+        }
+        return out
+    }
+
+    private static func imageTimestampPrefix() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        let shortId = String(UUID().uuidString.prefix(6)).lowercased()
+        return "\(f.string(from: Date()))-\(shortId)"
     }
 
     // MARK: - Todos Disk Operations

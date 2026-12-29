@@ -404,6 +404,8 @@ private struct AssistantTurnView: View {
 
 struct RichMarkdownView: View {
     let markdown: String
+    var imageBaseDirectory: String? = nil
+    var noteRelativePath: String? = nil
     let onOpenFile: (String) -> Void
 
     var body: some View {
@@ -421,6 +423,13 @@ struct RichMarkdownView: View {
                         .font(MacTheme.bodyFont)
                         .lineSpacing(4.5)
                         .foregroundStyle(MacTheme.textPrimary)
+                case .image(let alt, let source):
+                    MarkdownImageCard(
+                        alt: alt,
+                        source: source,
+                        baseDirectory: imageBaseDirectory,
+                        noteRelativePath: noteRelativePath
+                    )
                 case .code(let lang, let code):
                     CodeBlockCard(language: lang, code: code)
                 case .quote(let content):
@@ -667,9 +676,98 @@ private struct MarkdownTableView: View {
     }
 }
 
+private struct MarkdownImageCard: View {
+    let alt: String
+    let source: String
+    let baseDirectory: String?
+    let noteRelativePath: String?
+
+    private var remoteURL: URL? {
+        let lower = source.lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return nil }
+        return URL(string: source)
+    }
+
+    private var localFileURL: URL? {
+        guard remoteURL == nil else { return nil }
+        let base = baseDirectory ?? ""
+        return WorkbenchStorage.resolveNoteImageURL(source, workspacePath: base, noteRelativePath: noteRelativePath)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let localURL = localFileURL, let nsImage = NSImage(contentsOf: localURL) {
+                Button {
+                    NSWorkspace.shared.open(localURL)
+                } label: {
+                    Image(nsImage: nsImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: 640, maxHeight: 420, alignment: .leading)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(MacTheme.hairline, lineWidth: 0.75)
+                        )
+                        .pointingHandCursor()
+                }
+                .buttonStyle(.plain)
+                .help("点按在预览中查看原图：\(localURL.lastPathComponent)")
+            } else if let url = remoteURL {
+                AsyncImage(url: url) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: 640, maxHeight: 420, alignment: .leading)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(MacTheme.hairline, lineWidth: 0.75)
+                            )
+                    case .failure:
+                        missingPlaceholder("无法加载远程图片：\(source)")
+                    default:
+                        ProgressView()
+                            .controlSize(.small)
+                            .padding(16)
+                    }
+                }
+            } else {
+                missingPlaceholder("未找到图片文件：\(source)")
+            }
+
+            if !alt.isEmpty && alt != "图片" && alt != "截图" {
+                Text(alt)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MacTheme.textTertiary)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func missingPlaceholder(_ text: String) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: "photo.badge.exclamationmark")
+                .font(.system(size: 12))
+                .foregroundStyle(MacTheme.textTertiary)
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(MacTheme.textTertiary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(MacTheme.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
 private enum MarkdownBlock {
     case heading(Int, String)
     case paragraph(String)
+    case image(String, String)
     case code(String, String)
     case quote(String)
     case list(Bool, [String])
@@ -706,6 +804,13 @@ private enum MarkdownBlock {
             // Horizontal rule
             if trimmed == "---" || trimmed == "***" || trimmed == "___" {
                 blocks.append(.divider)
+                i += 1
+                continue
+            }
+
+            // Standalone Markdown image: ![alt](source)
+            if let img = parseImageLine(trimmed) {
+                blocks.append(.image(img.alt, img.source))
                 i += 1
                 continue
             }
@@ -788,7 +893,7 @@ private enum MarkdownBlock {
                 let cur = lines[i]
                 let t = cur.trimmingCharacters(in: .whitespaces)
                 if t.isEmpty || t.hasPrefix("```") || t.hasPrefix("#") || t.hasPrefix(">")
-                    || t == "---" || isUnorderedListItem(t) || stripOrderedPrefix(t) != nil {
+                    || t == "---" || parseImageLine(t) != nil || isUnorderedListItem(t) || stripOrderedPrefix(t) != nil {
                     break
                 }
                 paraLines.append(cur)
@@ -798,6 +903,18 @@ private enum MarkdownBlock {
         }
 
         return blocks
+    }
+
+    private static func parseImageLine(_ s: String) -> (alt: String, source: String)? {
+        guard s.hasPrefix("!["),
+              s.hasSuffix(")"),
+              let mid = s.range(of: "](") else { return nil }
+        let alt = String(s[s.index(s.startIndex, offsetBy: 2)..<mid.lowerBound])
+        let rawTarget = String(s[mid.upperBound..<s.index(before: s.endIndex)])
+            .trimmingCharacters(in: .whitespaces)
+        let source = rawTarget.split(separator: " ", maxSplits: 1).first.map(String.init) ?? rawTarget
+        guard !source.isEmpty else { return nil }
+        return (alt, source)
     }
 
     private static func isUnorderedListItem(_ s: String) -> Bool {

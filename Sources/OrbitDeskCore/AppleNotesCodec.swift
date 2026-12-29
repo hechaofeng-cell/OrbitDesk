@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Bidirectional Markdown <-> Apple Notes HTML codec and timestamp-safe three-way sync decision engine.
@@ -66,7 +67,8 @@ public enum AppleNotesCodec {
     // MARK: - Markdown -> Apple Notes HTML
 
     /// Converts a title + Markdown body into clean Apple Notes HTML (with `<h1>Title</h1>` as the first line so Notes.app displays the exact title).
-    public static func markdownToAppleNotesHTML(title: String, body: String) -> String {
+    /// When `assetBaseDirectory` is provided, local `![alt](assets/...)` images are embedded inline as base64 data URIs so they appear in Apple Notes.
+    public static func markdownToAppleNotesHTML(title: String, body: String, assetBaseDirectory: String? = nil) -> String {
         let safeTitle = escapeHTML(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名笔记" : title)
         var htmlParts: [String] = ["<div><h1>\(safeTitle)</h1></div>"]
 
@@ -174,6 +176,13 @@ public enum AppleNotesCodec {
                 continue
             }
 
+            // Standalone Markdown image: ![alt](path)
+            if let img = parseMarkdownImageLine(trimmed) {
+                htmlParts.append(renderImageToAppleNotesHTML(alt: img.alt, source: img.source, assetBaseDirectory: assetBaseDirectory))
+                idx += 1
+                continue
+            }
+
             // Normal paragraph line
             htmlParts.append("<div>\(convertInlineMarkdownToHTML(raw))</div>")
             idx += 1
@@ -215,6 +224,9 @@ public enum AppleNotesCodec {
             rebuilt += ns.substring(from: lastLoc)
             s = rebuilt
         }
+
+        // Preserve external <img src="https://..."> as Markdown images; keep compact placeholder for embedded binary images
+        s = convertHTMLImagesToMarkdown(s)
 
         // Convert links <a href="url">label</a> -> [label](url)
         s = replaceRegex(s, pattern: #"(?is)<a\b[^>]*href\s*=\s*"([^"]+)"[^>]*>(.*?)</a>"#, template: "[$2]($1)")
@@ -433,6 +445,110 @@ public enum AppleNotesCodec {
             }
         }
         return result
+    }
+
+    private static func parseMarkdownImageLine(_ trimmed: String) -> (alt: String, source: String)? {
+        guard trimmed.hasPrefix("!["),
+              trimmed.hasSuffix(")"),
+              let mid = trimmed.range(of: "](") else { return nil }
+        let alt = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 2)..<mid.lowerBound])
+        let rawTarget = String(trimmed[mid.upperBound..<trimmed.index(before: trimmed.endIndex)])
+            .trimmingCharacters(in: .whitespaces)
+        let source = rawTarget.split(separator: " ", maxSplits: 1).first.map(String.init) ?? rawTarget
+        guard !source.isEmpty else { return nil }
+        return (alt, source)
+    }
+
+    private static func renderImageToAppleNotesHTML(alt: String, source: String, assetBaseDirectory: String?) -> String {
+        let safeAlt = escapeHTML(alt.isEmpty ? "图片" : alt)
+        let lower = source.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return "<div><img src=\"\(escapeHTML(source))\" alt=\"\(safeAlt)\" style=\"max-width: 100%;\"></div>"
+        }
+        if let base = assetBaseDirectory,
+           let fileURL = WorkbenchStorage.resolveNoteImageURL(source, workspacePath: base),
+           let encoded = encodeLocalImageDataURI(from: fileURL) {
+            return "<div><img src=\"\(encoded)\" alt=\"\(safeAlt)\" style=\"max-width: 100%;\"></div>"
+        }
+        return "<div>[图片：\(safeAlt)]</div>"
+    }
+
+    private static func encodeLocalImageDataURI(from url: URL) -> String? {
+        guard let img = NSImage(contentsOf: url),
+              let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return nil
+        }
+        let maxDim: CGFloat = 1600
+        let w = CGFloat(cg.width)
+        let h = CGFloat(cg.height)
+        let targetCG: CGImage
+        if max(w, h) > maxDim, max(w, h) > 0 {
+            let scale = maxDim / max(w, h)
+            let tw = max(1, Int((w * scale).rounded()))
+            let th = max(1, Int((h * scale).rounded()))
+            if let ctx = CGContext(
+                data: nil, width: tw, height: th, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                ctx.interpolationQuality = .high
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: tw, height: th))
+                targetCG = ctx.makeImage() ?? cg
+            } else {
+                targetCG = cg
+            }
+        } else {
+            targetCG = cg
+        }
+        let rep = NSBitmapImageRep(cgImage: targetCG)
+        let ext = url.pathExtension.lowercased()
+        if ext == "png",
+           let png = rep.representation(using: .png, properties: [:]),
+           png.count <= 1_500_000 {
+            return "data:image/png;base64,\(png.base64EncodedString())"
+        }
+        if let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.82]) {
+            return "data:image/jpeg;base64,\(jpg.base64EncodedString())"
+        }
+        return nil
+    }
+
+    private static func convertHTMLImagesToMarkdown(_ input: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"(?is)<img\b[^>]*>"#) else { return input }
+        let ns = input as NSString
+        let matches = regex.matches(in: input, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return input }
+
+        var out = ""
+        var last = 0
+        for m in matches {
+            out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+            let tag = ns.substring(with: m.range)
+            let src = extractHTMLAttribute("src", from: tag) ?? ""
+            let alt = extractHTMLAttribute("alt", from: tag) ?? "图片"
+            if src.lowercased().hasPrefix("http://") || src.lowercased().hasPrefix("https://") {
+                out += "\n![\(alt)](\(src))\n"
+            } else if !src.isEmpty {
+                out += "\n[图片：\(alt)]\n"
+            }
+            last = m.range.location + m.range.length
+        }
+        out += ns.substring(from: last)
+        return out
+    }
+
+    private static func extractHTMLAttribute(_ name: String, from tag: String) -> String? {
+        let pattern = #"(?i)\b"# + name + #"\s*=\s*(?:"([^"]*)"|'([^']*)')"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = tag as NSString
+        guard let m = regex.firstMatch(in: tag, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        if m.range(at: 1).location != NSNotFound {
+            return ns.substring(with: m.range(at: 1))
+        }
+        if m.range(at: 2).location != NSNotFound {
+            return ns.substring(with: m.range(at: 2))
+        }
+        return nil
     }
 
     private static func replaceRegex(_ text: String, pattern: String, template: String) -> String {

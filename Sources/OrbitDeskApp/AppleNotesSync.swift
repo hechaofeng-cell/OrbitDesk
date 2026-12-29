@@ -86,7 +86,11 @@ final class AppleNotesSync {
         }
 
         do {
-            let html = AppleNotesCodec.markdownToAppleNotesHTML(title: note.title, body: note.body)
+            let html = AppleNotesCodec.markdownToAppleNotesHTML(
+                title: note.title,
+                body: note.body,
+                assetBaseDirectory: model.preferences.workspaceDirectory
+            )
             let created = try await Self.createAppleNote(folderName: Self.dedicatedFolderName, htmlBody: html)
             guard let newId = created.id, !newId.isEmpty else {
                 throw CoreError("Apple 备忘录未返回新笔记 ID。")
@@ -133,7 +137,11 @@ final class AppleNotesSync {
 
             if !remote.found {
                 // Remote note was removed in Apple Notes -> recreate safely in OrbitDesk folder so local content is preserved
-                let html = AppleNotesCodec.markdownToAppleNotesHTML(title: currentLocal.title, body: currentLocal.body)
+                let html = AppleNotesCodec.markdownToAppleNotesHTML(
+                    title: currentLocal.title,
+                    body: currentLocal.body,
+                    assetBaseDirectory: model.preferences.workspaceDirectory
+                )
                 let recreated = try await Self.createAppleNote(folderName: Self.dedicatedFolderName, htmlBody: html)
                 guard let newId = recreated.id, !newId.isEmpty else {
                     throw CoreError("无法在 Apple 备忘录中重建已删除的关联笔记。")
@@ -181,7 +189,11 @@ final class AppleNotesSync {
                 }
 
             case .pushToAppleNotes:
-                let html = AppleNotesCodec.markdownToAppleNotesHTML(title: currentLocal.title, body: currentLocal.body)
+                let html = AppleNotesCodec.markdownToAppleNotesHTML(
+                    title: currentLocal.title,
+                    body: currentLocal.body,
+                    assetBaseDirectory: model.preferences.workspaceDirectory
+                )
                 let res = try await Self.updateAppleNote(id: appleId, htmlBody: html)
                 if res.locked == true {
                     throw CoreError("备忘录已加密上锁，无法写入更新。")
@@ -213,7 +225,11 @@ final class AppleNotesSync {
                     body: converted.body,
                     tags: currentLocal.tags
                 )
-                let html = AppleNotesCodec.markdownToAppleNotesHTML(title: currentLocal.title, body: currentLocal.body)
+                let html = AppleNotesCodec.markdownToAppleNotesHTML(
+                    title: currentLocal.title,
+                    body: currentLocal.body,
+                    assetBaseDirectory: model.preferences.workspaceDirectory
+                )
                 let res = try await Self.updateAppleNote(id: appleId, htmlBody: html)
                 let syncedDate = res.modifiedMs.map { Date(timeIntervalSince1970: $0 / 1000.0) } ?? Date()
                 var updated = currentLocal

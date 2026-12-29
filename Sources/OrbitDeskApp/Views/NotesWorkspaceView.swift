@@ -1,5 +1,7 @@
+import AppKit
 import OrbitDeskCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Sidebar list rendered inside the unified macOS NavigationSplitView when `activeMode == .notes`.
 struct NotesSidebarContent: View {
@@ -284,6 +286,8 @@ struct NotesDetailView: View {
     @State private var draftPinned: Bool = false
     @State private var isDirty: Bool = false
     @State private var loadedPath: String = ""
+    @State private var isImageDropTargeted: Bool = false
+    @State private var pendingInsertion: NoteMarkdownInsertion? = nil
 
     var body: some View {
         if let note = model.selectedNote {
@@ -319,6 +323,17 @@ struct NotesDetailView: View {
                             .controlSize(.small)
                             .disabled(!isDirty)
                             .pointingHandCursor(isDirty)
+
+                            Button {
+                                chooseAndInsertImages(into: note)
+                            } label: {
+                                Label("插入图片", systemImage: "photo.badge.plus")
+                                    .font(.system(size: 12))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .pointingHandCursor()
+                            .help("插入图片到光标位置（也支持直接拖入或 ⌘V 粘贴截图）")
 
                             Button {
                                 model.sendNoteToAgent(currentDraftNote(from: note))
@@ -471,6 +486,36 @@ struct NotesDetailView: View {
                 }
                 .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
                 .background(MacTheme.canvasBackground)
+                .overlay {
+                    if isImageDropTargeted {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
+                            .background(Color.accentColor.opacity(0.06).clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous)))
+                            .overlay {
+                                VStack(spacing: 8) {
+                                    Image(systemName: "photo.badge.plus")
+                                        .font(.system(size: 28, weight: .light))
+                                        .foregroundStyle(Color.accentColor)
+                                    Text("松开以插入图片到笔记（保存到工作区 assets/）")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                }
+                                .padding(18)
+                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .padding(14)
+                    }
+                }
+                .onDrop(of: [.fileURL], isTargeted: $isImageDropTargeted) { providers in
+                    for provider in providers {
+                        _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                            guard let url else { return }
+                            Task { @MainActor in
+                                insertImageURLs([url], into: note)
+                            }
+                        }
+                    }
+                    return true
+                }
 
                 if showOutline {
                     noteOutlineInspector(note: currentDraftNote(from: note))
@@ -520,18 +565,32 @@ struct NotesDetailView: View {
     }
 
     private var markdownEditor: some View {
-        TextEditor(text: $draftBody)
-            .font(MacTheme.codeFont)
-            .scrollContentBackground(.hidden)
-            .padding(16)
-            .background(MacTheme.canvasBackground)
-            .onChange(of: draftBody) { _, _ in isDirty = true }
+        NoteMarkdownTextView(
+            text: $draftBody,
+            pendingInsertion: $pendingInsertion,
+            onUserEdit: { isDirty = true },
+            onDropImageURLs: { urls in
+                if let note = model.selectedNote {
+                    insertImageURLs(urls, into: note)
+                }
+            },
+            onPasteImage: { image in
+                if let note = model.selectedNote {
+                    insertPastedImage(image, into: note)
+                }
+            }
+        )
+        .background(MacTheme.canvasBackground)
     }
 
     private var markdownPreview: some View {
         ScrollView {
             let rendered = rewriteWikiLinksForMarkdown(draftBody)
-            RichMarkdownView(markdown: rendered) { target in
+            RichMarkdownView(
+                markdown: rendered,
+                imageBaseDirectory: model.preferences.workspaceDirectory,
+                noteRelativePath: model.selectedNote?.relativePath
+            ) { target in
                 if target.hasPrefix("wikilink:") {
                     model.openOrCreateWikiLink(String(target.dropFirst("wikilink:".count)))
                 } else {
@@ -544,6 +603,68 @@ struct NotesDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(MacTheme.canvasBackground)
+    }
+
+    private func chooseAndInsertImages(into note: NoteItem) {
+        let panel = NSOpenPanel()
+        panel.title = "选择要插入笔记的图片"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.image]
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            insertImageURLs(panel.urls, into: note)
+        }
+    }
+
+    private func insertImageURLs(_ urls: [URL], into note: NoteItem) {
+        var snippets: [String] = []
+        var lastError = ""
+        for url in urls {
+            do {
+                let saved = try WorkbenchStorage.saveNoteImage(from: url, workspacePath: model.preferences.workspaceDirectory)
+                snippets.append("![\(saved.altText)](\(saved.relativePath))")
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+        if !snippets.isEmpty {
+            let block = "\n" + snippets.joined(separator: "\n\n") + "\n"
+            insertMarkdownSnippet(block, into: note)
+            model.statusBanner = "已插入 \(snippets.count) 张图片到笔记"
+        }
+        if !lastError.isEmpty {
+            model.globalError = lastError
+        }
+    }
+
+    private func insertPastedImage(_ image: NSImage, into note: NoteItem) {
+        do {
+            let saved = try WorkbenchStorage.saveNoteImage(image, suggestedName: "截图", workspacePath: model.preferences.workspaceDirectory)
+            let block = "\n![\(saved.altText)](\(saved.relativePath))\n"
+            insertMarkdownSnippet(block, into: note)
+            model.statusBanner = "已粘贴图片到笔记（\(saved.relativePath)）"
+        } catch {
+            model.globalError = error.localizedDescription
+        }
+    }
+
+    private func insertMarkdownSnippet(_ snippet: String, into note: NoteItem) {
+        if viewMode == .preview {
+            // In preview-only mode, append cleanly and save
+            draftBody = draftBody.hasSuffix("\n") || draftBody.isEmpty ? (draftBody + snippet) : (draftBody + "\n" + snippet)
+            isDirty = true
+            saveCurrentNote(note)
+        } else {
+            pendingInsertion = NoteMarkdownInsertion(snippet: snippet)
+            isDirty = true
+            // Save right after insertion applies to draftBody so Apple Notes sync & disk stay consistent
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                if let latest = model.notes.first(where: { $0.relativePath == note.relativePath }) {
+                    saveCurrentNote(latest)
+                }
+            }
+        }
     }
 
     private func noteOutlineInspector(note: NoteItem) -> some View {
@@ -889,5 +1010,139 @@ private struct AppleNotesImportSheet: View {
             loadError = error.localizedDescription
         }
         isLoading = false
+    }
+}
+
+// MARK: - Native AppKit Markdown Editor with Image Paste (⌘V), Image Drop, and Caret Insertion
+
+private struct NoteMarkdownInsertion: Equatable {
+    let id = UUID()
+    let snippet: String
+}
+
+private struct NoteMarkdownTextView: NSViewRepresentable {
+    @Binding var text: String
+    @Binding var pendingInsertion: NoteMarkdownInsertion?
+    var onUserEdit: () -> Void
+    var onDropImageURLs: ([URL]) -> Void
+    var onPasteImage: (NSImage) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+
+        let tv = NoteEditorNSTextView()
+        tv.delegate = context.coordinator
+        tv.coordinator = context.coordinator
+        context.coordinator.textView = tv
+        tv.isRichText = false
+        tv.allowsUndo = true
+        tv.drawsBackground = false
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.textContainerInset = NSSize(width: 16, height: 16)
+        tv.textContainer?.widthTracksTextView = true
+        tv.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        tv.textColor = .labelColor
+        tv.isAutomaticQuoteSubstitutionEnabled = false
+        tv.isAutomaticDashSubstitutionEnabled = false
+        tv.registerForDraggedTypes([.fileURL, .string])
+        tv.string = text
+
+        scrollView.documentView = tv
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let tv = scrollView.documentView as? NoteEditorNSTextView else { return }
+
+        if tv.string != text {
+            let savedSelection = tv.selectedRange()
+            tv.string = text
+            let clampedLoc = min(savedSelection.location, (text as NSString).length)
+            tv.setSelectedRange(NSRange(location: clampedLoc, length: 0))
+        }
+
+        if let insertion = pendingInsertion, context.coordinator.lastHandledInsertionId != insertion.id {
+            context.coordinator.lastHandledInsertionId = insertion.id
+            let range = tv.selectedRange()
+            if tv.shouldChangeText(in: range, replacementString: insertion.snippet) {
+                tv.replaceCharacters(in: range, with: insertion.snippet)
+                tv.didChangeText()
+                let newCaret = range.location + (insertion.snippet as NSString).length
+                tv.setSelectedRange(NSRange(location: newCaret, length: 0))
+                tv.scrollRangeToVisible(NSRange(location: newCaret, length: 0))
+            }
+            Task { @MainActor in
+                self.pendingInsertion = nil
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: NoteMarkdownTextView
+        weak var textView: NoteEditorNSTextView?
+        var lastHandledInsertionId: UUID?
+
+        init(_ parent: NoteMarkdownTextView) {
+            self.parent = parent
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let tv = textView else { return }
+            if parent.text != tv.string {
+                parent.text = tv.string
+                parent.onUserEdit()
+            }
+        }
+    }
+
+    final class NoteEditorNSTextView: NSTextView {
+        weak var coordinator: Coordinator?
+
+        override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+            if let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+               !urls.isEmpty {
+                return .copy
+            }
+            return super.draggingEntered(sender)
+        }
+
+        override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+            if let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+               !urls.isEmpty {
+                coordinator?.parent.onDropImageURLs(urls)
+                return true
+            }
+            return super.performDragOperation(sender)
+        }
+
+        override func paste(_ sender: Any?) {
+            let pb = NSPasteboard.general
+            let hasPlainText = (pb.string(forType: .string)?.isEmpty == false)
+            if !hasPlainText {
+                if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+                   !urls.isEmpty {
+                    coordinator?.parent.onDropImageURLs(urls)
+                    return
+                }
+                if let img = NSImage(pasteboard: pb) {
+                    coordinator?.parent.onPasteImage(img)
+                    return
+                }
+            }
+            super.paste(sender)
+        }
     }
 }
