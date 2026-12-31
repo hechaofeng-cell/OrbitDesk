@@ -374,7 +374,7 @@ struct CommandPaletteOverlay: View {
         }
 
         // 6. Loaded Agent Threads (across Local & Connected SSH)
-        for envTarget in model.unifiedTargetsForCurrentAgent {
+        for envTarget in model.desktopTargets {
             let ws = model.workspace(for: envTarget)
             let prefix = envTarget.isRemote ? "SSH · \(envTarget.host)" : "本机"
             for thread in ws.threads {
@@ -382,7 +382,7 @@ struct CommandPaletteOverlay: View {
                     id: "thread-\(envTarget.id)-\(thread.id)", category: "对话",
                     icon: "bubble.left.and.bubble.right", iconColor: .accentColor,
                     title: thread.title,
-                    subtitle: "\(prefix) · \(thread.cwd.abbreviatedHomePath)",
+                    subtitle: "\(envTarget.agent.displayName) · \(prefix) · \(thread.cwd.abbreviatedHomePath)",
                     shortcut: ""
                 ) {
                     model.activeMode = .agent

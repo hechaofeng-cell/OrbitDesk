@@ -224,7 +224,17 @@ private struct WorkspaceDetail: View {
         let chat = ws.currentChat
         switch mode {
         case .agent:
-            if chat.inspectorOpen && model.activeMode == .agent {
+            if let id = model.directID, let p = model.agentProfile(for: id) {
+                DirectChatView(profile: p).id(id)
+            } else if model.noChat {
+                VStack(spacing: 18) {
+                    Label("欢迎使用 OrbitDesk", systemImage: "sparkles").font(.title2.bold())
+                    Text("启用本机助手或在「智能体与插件」添加 OpenAI 兼容 API。")
+                    SettingsLink { Text("管理智能体") }
+                    Button("重新检测") { model.detectAgents(); model.reconcileDesktop() }
+                    Button("暂时跳过，打开笔记") { model.activeMode = .notes }
+                }
+            } else if chat.inspectorOpen && model.activeMode == .agent {
                 if chat.inspectorExpanded {
                     InspectorView(host: model.target.host, chat: chat)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -242,7 +252,15 @@ private struct WorkspaceDetail: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         case .collab:
-            if let room = model.selectedCollabRoom {
+            if model.showRoomHome {
+                ScrollView {
+                    VStack(spacing: 20) {
+                        Text("协作首页").font(.title.bold())
+                        Button("新建协作室") { _ = model.createCollabRoom() }
+                        UsagePanel(rooms: true)
+                    }.padding(30).frame(maxWidth: .infinity)
+                }
+            } else if let room = model.selectedCollabRoom {
                 let roomInspector = model.collabInspectorChat(for: room)
                 if roomInspector.inspectorOpen && model.activeMode == .collab {
                     if roomInspector.inspectorExpanded {
@@ -347,7 +365,11 @@ private struct WorkspaceTitle: View {
 
     var body: some View {
         let chat = model.currentWorkspace.currentChat
-        if model.activeMode == .agent {
+        if model.activeMode == .agent && (model.directID != nil || model.noChat) {
+            Text(model.directID.flatMap { model.agentProfile(for: $0)?.name } ?? "OrbitDesk")
+        } else if model.activeMode == .collab && model.showRoomHome {
+            Text("协作首页")
+        } else if model.activeMode == .agent {
             let localMissing = !model.target.isRemote && !chat.cwd.isEmpty && !FileManager.default.fileExists(atPath: chat.cwd)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
@@ -396,7 +418,7 @@ private struct WorkspaceTitle: View {
                 .help(chat.cwd.isEmpty ? "" : "\(chat.cwd)\n点按定位或查看项目目录")
             }
             .frame(maxWidth: 420, alignment: .leading)
-        } else if model.activeMode == .collab, let room = model.selectedCollabRoom {
+        } else if model.activeMode == .collab, !model.showRoomHome, let room = model.selectedCollabRoom {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
                     Text(room.title)
@@ -470,7 +492,7 @@ private struct WorkspaceActions: View {
         let ws = model.currentWorkspace
         let chat = ws.currentChat
         HStack(spacing: 8) {
-            if model.activeMode == .agent {
+            if model.activeMode == .agent && model.directID == nil && !model.noChat {
                 if let threadId = chat.threadId {
                     Button {
                         let summary = ThreadSummary(id: threadId, title: chat.title, cwd: chat.cwd, updatedMs: 0, model: chat.model, sourceDataDir: chat.sourceDataDir)
@@ -506,7 +528,7 @@ private struct WorkspaceActions: View {
                 .disabled(chat.cwd.isEmpty)
                 .pointingHandCursor(!chat.cwd.isEmpty)
                 .help("显示或隐藏项目目录树与文档预览 (⌘⇧E)")
-            } else if model.activeMode == .collab, let room = model.selectedCollabRoom {
+            } else if model.activeMode == .collab, !model.showRoomHome, let room = model.selectedCollabRoom {
                 let roomInspector = model.collabInspectorChat(for: room)
                 Button {
                     withAnimation(.snappy(duration: 0.2)) {

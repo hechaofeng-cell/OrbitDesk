@@ -156,10 +156,10 @@ final class TargetWorkspace: Identifiable {
         result: ProjectFilterResult
     )?
 
-    func projects(filter: ProjectFilterPreferences, showAll: Bool) -> ProjectFilterResult {
+    func projects(filter: ProjectFilterPreferences, showAll: Bool, search: String? = nil) -> ProjectFilterResult {
         let items = threads
         let exists = directoryExistsCache
-        let query = filterText
+        let query = search ?? filterText
         let minute = filter.recentDaysLimit > 0 ? Int(Date().timeIntervalSince1970 / 60) : 0
         if let cachedProjects, cachedProjects.filter == filter, cachedProjects.showAll == showAll,
            cachedProjects.query == query, cachedProjects.minute == minute {
@@ -262,7 +262,7 @@ final class AppModel {
                 ws.threads = []
                 ws.cursor = nil
                 ws.lastSyncedAt = nil
-                if tgt.agent == target.agent {
+                if allows(tgt.agent, host: tgt.host) {
                     Task { await loadThreads(for: tgt, force: true) }
                 }
             }
@@ -300,6 +300,16 @@ final class AppModel {
     var statusBanner: String = ""
 
     // Pluggable Agent Profiles & Multi-Agent Collaboration Rooms
+    var availability = Dictionary(uniqueKeysWithValues: AgentKind.allCases.map {
+        ($0, AvailabilityMode(rawValue: UserDefaults.standard.string(forKey: "availability." + $0.rawValue) ?? "") ?? .automatic)
+    })
+    var detected = Set<AgentKind>()
+    var directID: String?
+    let direct = DirectBook()
+    let meter = UsageBook()
+    var sidebarFilter: String?
+    var sidebarQuery = ""
+    var showRoomHome = false
     var agentProfiles: [AgentProfile] = []
     var collabRooms: [CollabRoom] = []
     var collabRoomsLoaded: Bool = false
@@ -334,6 +344,8 @@ final class AppModel {
         self.configuredHosts = SSHConfig.configuredHosts()
         self.grantedRoots.insert(rootKey(host: "", cwd: defaultLocalProject))
         self.agentProfiles = pluginStore.allProfiles()
+        detectAgents()
+        reconcileDesktop(initial: true)
         if let issue = pluginStore.migrationError { globalError = issue }
 
         let initialTarget = AgentTarget(agent: .codex, host: "")
@@ -348,7 +360,7 @@ final class AppModel {
                 await self.historyPool.invalidate(host: host)
             }
         }
-        // Local project membership comes from the current desktop index, never an old all-history snapshot.
+        // Local snapshots are display-only until the desktop index confirms membership.
     }
 
     var currentWorkspace: TargetWorkspace {
@@ -414,8 +426,10 @@ final class AppModel {
         appUILog.notice("OrbitDesk bootstrap builtAt=\(builtAt, privacy: .public)")
         refreshConfiguredHosts()
         loadCollaborationRooms()
-        Task { await loadThreads(for: target, more: false, force: false) }
-        autoConnectSavedSSHHostsOnLaunch()
+        direct.load()
+        meter.load()
+        for t in desktopTargets { Task { await loadThreads(for: t) } }
+        if AgentKind.allCases.contains(where: { mode($0) != .disabled }) { autoConnectSavedSSHHostsOnLaunch() }
     }
 
     // MARK: - Local Knowledge Notes, Todos & ZIP Backup
@@ -655,6 +669,13 @@ final class AppModel {
     func sendNoteToAgent(_ note: NoteItem) {
         let chat = currentWorkspace.currentChat
         let snippet = "参考笔记「\(note.title)」：\n\n\(note.body)\n\n"
+        if let directID {
+            let key = direct.selected[directID]?.uuidString ?? directID
+            direct.drafts[key, default: ""] += snippet
+            activeMode = .agent
+            return
+        }
+        guard !noChat else { globalError = "请先配置对话助手"; return }
         let combined = chat.draft + (chat.draft.isEmpty ? "" : "\n") + snippet
         chat.draft = String(combined.prefix(32_000))
 
@@ -872,7 +893,7 @@ final class AppModel {
     func setAgyDataSource(_ source: AgyDataSource) {
         guard preferences.agyDataSource != source else { return }
         updatePreferences { $0.agyDataSource = source }
-        let agyTargets = unifiedTargetsForCurrentAgent.filter { $0.agent == .agy }
+        let agyTargets = desktopTargets.filter { $0.agent == .agy }
         for tgt in agyTargets {
             let ws = workspace(for: tgt)
             ws.listError = ""
@@ -896,7 +917,7 @@ final class AppModel {
     // MARK: - Sidebar Project Filtering, Pinning & Hiding
 
     func projectFilterResult(for envTarget: AgentTarget) -> ProjectFilterResult {
-        workspace(for: envTarget).projects(filter: preferences.projectFilter, showAll: showAllProjectsOverride)
+        workspace(for: envTarget).projects(filter: preferences.projectFilter, showAll: showAllProjectsOverride, search: sidebarQuery)
     }
 
     func updateProjectFilter(_ mutate: (inout ProjectFilterPreferences) -> Void) {
@@ -1037,9 +1058,9 @@ final class AppModel {
     @discardableResult
     private func hydrateWorkspaceFromCache(for tgt: AgentTarget, replaceExisting: Bool = false) -> CachedWorkspaceSnapshot? {
         let ws = workspace(for: tgt)
-        guard tgt.isRemote else { return nil }
+        guard tgt.isRemote || !showAllProjectsOverride else { return nil }
         let key = cacheKey(for: tgt, archived: ws.showArchived)
-        guard let snap = threadCache.snapshot(for: key) else { return nil }
+        guard let snap = threadCache.snapshot(for: key), tgt.isRemote || snap.isFresh(ttl: 86400) else { return nil }
         if replaceExisting || ws.threads.isEmpty {
             ws.threads = snap.threads
             ws.cursor = snap.cursor
@@ -1047,6 +1068,7 @@ final class AppModel {
             if ws.models.isEmpty && !snap.models.isEmpty {
                 ws.models = snap.models
             }
+            guard tgt.isRemote else { return snap }
             for cwd in Set(snap.threads.map(\.cwd)) where !cwd.isEmpty {
                 grantRoot(host: tgt.host, cwd: cwd)
             }
@@ -1057,7 +1079,10 @@ final class AppModel {
 
     func switchTarget(_ next: AgentTarget) {
         appUILog.notice("switchTarget from=\(self.target.id, privacy: .public) to=\(next.id, privacy: .public)")
-        guard target != next else { return }
+        guard allows(next.agent, host: next.host) else { return }
+        directID = nil
+        remember(next.agent.profileID)
+        guard target != next else { if currentWorkspace.models.isEmpty { loadModelsIfNeeded(for: next) }; return }
         let agentChanged = target.agent != next.agent
         target = next
         if workspaces[next] == nil {
@@ -1076,6 +1101,8 @@ final class AppModel {
     }
 
     func startNewChat(in cwd: String? = nil) {
+        if let directID, cwd == nil { direct.select(directID, fresh: true); return }
+        guard !noChat else { return }
         let ws = currentWorkspace
         let resolvedCwd = cwd ?? ws.currentChat.cwd
         if resolvedCwd.isEmpty {
@@ -1103,6 +1130,8 @@ final class AppModel {
     }
 
     func chooseLocalProject() {
+        if let directID { direct.newProject(directID); return }
+        guard !noChat else { globalError = "请先选择支持项目操作的助手"; return }
         if target.isRemote {
             if currentRemoteInfo == nil {
                 showRemoteSheet = true
@@ -1335,7 +1364,7 @@ final class AppModel {
             workspaces[remoteTarget] = TargetWorkspace(target: remoteTarget, defaultProject: "")
         }
         _ = hydrateWorkspaceFromCache(for: remoteTarget)
-        Task { await loadThreads(for: remoteTarget, more: false, force: false) }
+        for t in desktopTargets where t.host == trimmed { Task { await loadThreads(for: t) } }
         return info
     }
 
@@ -1362,12 +1391,14 @@ final class AppModel {
         showRemoteSheet = false
         globalError = ""
         let nextTarget = AgentTarget(agent: preferredAgent, host: trimmed)
+        guard allows(preferredAgent, host: trimmed) else { return info }
+        directID = nil
         target = nextTarget
         if workspaces[nextTarget] == nil {
             workspaces[nextTarget] = TargetWorkspace(target: nextTarget, defaultProject: "")
         }
         _ = hydrateWorkspaceFromCache(for: nextTarget)
-        Task { await loadThreads(for: nextTarget, more: false, force: false) }
+        for t in desktopTargets where t.host == trimmed { Task { await loadThreads(for: t) } }
         return info
     }
 
@@ -1395,7 +1426,8 @@ final class AppModel {
         connectingSSHHosts.remove(host)
         showRemoteSheet = false
         if target.host == host {
-            switchTarget(AgentTarget(agent: .codex, host: ""))
+            target = AgentTarget(agent: target.agent)
+            reconcileDesktop()
         }
     }
 
@@ -1414,6 +1446,7 @@ final class AppModel {
     // MARK: - Agent Operations
 
     func loadThreads(for tgt: AgentTarget, more: Bool = false, archived: Bool? = nil, force: Bool = false) async {
+        guard allows(tgt.agent, host: tgt.host) else { return }
         let ws = workspace(for: tgt)
         if tgt.isRemote {
             guard let info = connections[tgt.host] else { return }
@@ -1428,7 +1461,7 @@ final class AppModel {
 
         if !more {
             let cached = hydrateWorkspaceFromCache(for: tgt, replaceExisting: ws.threads.isEmpty)
-            if !force, let cached, cached.isFresh(ttl: ThreadCacheStore.defaultTTL) {
+            if tgt.isRemote, !force, let cached, cached.isFresh(ttl: ThreadCacheStore.defaultTTL) {
                 if ws.models.isEmpty {
                     loadModelsIfNeeded(for: tgt)
                 }
@@ -1478,6 +1511,10 @@ final class AppModel {
                 }
 
                 if let localThreads {
+                    if tgt.agent == .codex && !useArchived && self.allows(.codex, host: "") {
+                        let excluded = Set(self.collabRooms.flatMap { $0.agentSessionIds.values })
+                        self.meter.importHistory(localThreads.map(\.id).filter { !excluded.contains($0) })
+                    }
                     incoming = localThreads
                     nextCursor = nil
                 } else if tgt.agent == .agy {
@@ -1537,7 +1574,7 @@ final class AppModel {
                     models: ws.models,
                     updatedAt: ws.lastSyncedAt ?? Date()
                 )
-                if tgt.isRemote { self.threadCache.save(snap, for: cKey) }
+                if tgt.isRemote || (localIndex && localThreads != nil) { self.threadCache.save(snap, for: cKey) }
 
                 if !useArchived && ws.models.isEmpty {
                     self.loadModelsIfNeeded(for: tgt)
@@ -1618,7 +1655,7 @@ final class AppModel {
     }
 
     private func loadModelsIfNeeded(for tgt: AgentTarget) {
-        guard !modelLoadInFlight.contains(tgt) else { return }
+        guard target == tgt, directID == nil, allows(tgt.agent, host: tgt.host), !modelLoadInFlight.contains(tgt) else { return }
         if tgt.isRemote && connections[tgt.host] == nil { return }
         modelLoadInFlight.insert(tgt)
         Task { @MainActor [weak self] in
@@ -1652,6 +1689,7 @@ final class AppModel {
     }
 
     func openThread(_ thread: ThreadSummary, reload: Bool = false, fork: Bool = false, turn: String? = nil) {
+        guard directID == nil, !noChat else { return }
         if isCurrentTargetOffline {
             showRemoteSheet = true
             return
@@ -1774,6 +1812,7 @@ final class AppModel {
     }
 
     func sendCurrentMessage() {
+        guard directID == nil, !noChat else { return }
         let ws = currentWorkspace
         let chat = ws.currentChat
         let text = chat.draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1816,6 +1855,9 @@ final class AppModel {
                         agyDataDir: dataDir
                     )
                 )
+                if chat.activeRunKey == runKey {
+                    meter.record(UsageSample(tgt.agent.profileID, usage: response.usage))
+                }
                 if let usage = response.usage, chat.activeRunKey == runKey,
                    let index = chat.messages.lastIndex(where: { $0.role == .assistant || $0.role == .user }),
                    chat.messages[index].role == .assistant {
@@ -2409,6 +2451,8 @@ final class AppModel {
     }
 
     func shutdownAll() async {
+        direct.cancelAll()
+        meter.flush()
         appleNotes.cancelPending()
         for entry in activeReadTasks.values { entry.task.cancel() }
         activeReadTasks.removeAll()

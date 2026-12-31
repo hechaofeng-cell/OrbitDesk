@@ -65,6 +65,7 @@ struct ComposerView: View {
                 .frame(height: min(max(editorHeight, 52), 200))
 
                 HStack(spacing: 8) {
+                    ProviderMenu()
                     // Add inline attachment button (zero remote disk writes)
                     Button {
                         model.chooseAttachmentsForCurrentChat()

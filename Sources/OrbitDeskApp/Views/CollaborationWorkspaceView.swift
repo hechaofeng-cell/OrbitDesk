@@ -11,6 +11,9 @@ struct CollabSidebarContent: View {
     var body: some View {
         VStack(spacing: 0) {
             VStack(spacing: 2) {
+                Button { model.showRoomHome = true } label: {
+                    Label("协作首页", systemImage: "chart.bar").frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                }.buttonStyle(.plain)
                 Button {
                     _ = model.createCollabRoom()
                 } label: {
@@ -77,9 +80,10 @@ struct CollabSidebarContent: View {
                         CollabRoomRow(
                             room: room,
                             participants: model.roomParticipants(for: room),
-                            isSelected: model.selectedCollabRoom?.id == room.id,
+                            isSelected: !model.showRoomHome && model.selectedCollabRoom?.id == room.id,
                             isBusy: model.isCollabRoomBusy(room.id),
                             onSelect: {
+                                model.showRoomHome = false
                                 model.selectedCollabRoomId = room.id
                             }
                         )
@@ -280,6 +284,7 @@ struct CollaborationRoomView: View {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 14) {
                                 if room.messages.isEmpty {
+                                    UsagePanel(rooms: true).frame(maxWidth: .infinity)
                                     emptyState
                                         .frame(maxWidth: .infinity)
                                         .padding(.top, 56)
@@ -449,7 +454,7 @@ struct CollaborationRoomView: View {
                     Menu {
                         Text("管理协作室成员")
                         Divider()
-                        ForEach(model.enabledAgentProfiles) { p in
+                        ForEach(model.profiles(host: room.host)) { p in
                             let included = room.participantIds.contains(p.id)
                             Button {
                                 model.toggleCollabParticipant(p.id, in: room.id)

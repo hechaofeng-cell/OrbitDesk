@@ -302,7 +302,7 @@ private struct AgentWelcomeCanvas: View {
                     icon: "person.2.wave.2",
                     tint: Color(nsColor: .systemPurple),
                     title: "进入多智能体协作",
-                    subtitle: "在同一窗口同时 @Antigravity 与 @Codex 接力讨论",
+                    subtitle: "在同一窗口邀请已启用的智能体接力讨论",
                     action: {
                         model.activeMode = .collab
                     }
@@ -442,6 +442,8 @@ private struct AgentWelcomeCanvas: View {
             }
             .frame(maxWidth: 580)
             .workspaceEntrance(after: 0.085, lift: 6)
+
+            UsagePanel()
 
             // 3 Airy Starter Cards (adapts cleanly to narrow split panes via ViewThatFits)
             ViewThatFits(in: .horizontal) {

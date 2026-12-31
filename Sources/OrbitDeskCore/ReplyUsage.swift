@@ -127,7 +127,7 @@ extension ReplyUsage {
         }
     }
 
-    static func history(_ data: Data) -> [String: ReplyUsage] {
+    static func history(_ data: Data, completed: ((String, String, ReplyUsage) -> Void)? = nil) -> [String: ReplyUsage] {
         var results = [String: ReplyUsage]()
         var turn: String?
         var meter = TurnMeter()
@@ -149,11 +149,47 @@ extension ReplyUsage {
                 if let id = turn, id == event["turn_id"] as? String, var value = meter.usage {
                     if let ms = event["duration_ms"] as? Double { value.setTime(ms / 1000) }
                     results[id] = value
+                    if let stamp = row["timestamp"] as? String { completed?(id, stamp, value) }
                 }
                 turn = nil
             default: break
             }
         }
         return results
+    }
+}
+
+extension ReplyUsage {
+    /// Only read indexed, visible sessions. Bound offline work and exclude copied turns in forks.
+    public static func priorUsage(ids: [String], before cutoff: Date) -> [UsageSample] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let root = home.appendingPathComponent(".codex")
+        let valid = ids.compactMap { UUID(uuidString: $0) == nil ? nil : "'\($0)'" }.prefix(200)
+        guard !valid.isEmpty, let rows = try? JobDiscovery(home: home).query(root.appendingPathComponent("state_5.sqlite"),
+            "SELECT id, rollout_path FROM threads WHERE id IN (\(valid.joined(separator: ","))) ORDER BY updated_at DESC") else { return [] }
+        var seen = Set<String>(), samples = [UsageSample]()
+        var remaining = 96 * 1024 * 1024
+        let fractional = ISO8601DateFormatter(), basic = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        for row in rows where row.count == 2 {
+            if Task.isCancelled || remaining <= 0 { break }
+            let file = URL(fileURLWithPath: row[1]).resolvingSymlinksInPath()
+            guard file.path.hasPrefix(root.appendingPathComponent("sessions").path + "/"),
+                  file.lastPathComponent.contains(row[0]), file.pathExtension == "jsonl",
+                  (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+                  let handle = try? FileHandle(forReadingFrom: file) else { continue }
+            defer { try? handle.close() }
+            let limit = min(remaining, 8 * 1024 * 1024)
+            guard let size = try? handle.seekToEnd() else { continue }
+            do { try handle.seek(toOffset: size > limit ? size - UInt64(limit) : 0) } catch { continue }
+            guard let data = try? handle.read(upToCount: limit) else { continue }
+            remaining -= data.count
+            _ = history(data) { id, stamp, usage in
+                guard let date = fractional.date(from: stamp) ?? basic.date(from: stamp), date < cutoff,
+                      date.timeIntervalSinceNow > -190 * 86400, seen.insert(id).inserted else { return }
+                samples.append(UsageSample(AgentKind.codex.profileID, date: date, usage: usage))
+            }
+        }
+        return samples
     }
 }

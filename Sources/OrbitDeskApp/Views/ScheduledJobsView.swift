@@ -208,7 +208,9 @@ struct ScheduledJobsView: View {
                         Button(job.id.hasPrefix("agy:") ? "查看 Antigravity 会话" : "打开原会话") {
                             let model = AppModel.shared
                             model.activeMode = .agent
-                            model.switchTarget(AgentTarget(agent: job.id.hasPrefix("agy:") ? .agy : .codex))
+                            let kind: AgentKind = job.id.hasPrefix("agy:") ? .agy : .codex
+                            guard model.allows(kind, host: "") else { errorText = "请先启用 " + kind.displayName; return }
+                            model.switchTarget(AgentTarget(agent: kind))
                             let thread = model.currentWorkspace.threads.first(where: { $0.id == id })
                                 ?? ThreadSummary(id: id, title: job.name, cwd: job.cwd, updatedMs: 0, sourceDataDir: job.id.hasPrefix("agy:") ? .cli : nil)
                             model.openThread(thread, reload: true)

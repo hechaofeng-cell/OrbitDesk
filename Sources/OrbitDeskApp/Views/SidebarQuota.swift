@@ -6,9 +6,16 @@ struct SidebarQuota: View {
     let visible: Bool
     @Environment(\.scenePhase) private var phase
 
-    private struct Snapshot {
+    private struct Snapshot: Codable {
         let groups: [QuotaGroup]
         let date: Date
+    }
+
+    static func summary(_ agent: AgentKind) -> String {
+        guard let data = UserDefaults.standard.data(forKey: "quota." + agent.rawValue),
+              let cached = try? JSONDecoder().decode(Snapshot.self, from: data),
+              let window = cached.groups.first?.fiveHours else { return "" }
+        return " \(Int(window.remaining.rounded()))%" + (Date().timeIntervalSince(cached.date) > 300 ? "*" : "")
     }
 
     private struct Request: Equatable {
@@ -24,7 +31,8 @@ struct SidebarQuota: View {
     @State private var failed: Set<AgentKind> = []
 
     var body: some View {
-        let snapshot = snapshots[agent]
+        let key = "quota." + agent.rawValue
+        let snapshot = snapshots[agent] ?? UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0) }
         let request = Request(agent: agent, active: visible && phase == .active, revision: revision)
         VStack(spacing: 5) {
             Button {
@@ -33,10 +41,10 @@ struct SidebarQuota: View {
                 revision += 1
             } label: {
                 HStack(spacing: 4) {
-                    Text("剩余额度")
+                    Text(agent.displayName + " · 额度")
                     Spacer()
                     if loading == agent || ((snapshot == nil || forceRefresh == agent) && !failed.contains(agent)) {
-                        Text("查询中…")
+                        Text(snapshot == nil ? "—" : "上次结果")
                     } else if failed.contains(agent) {
                         Text(snapshot == nil ? "暂不可用 · 重试" : "上次结果 · 重试")
                     } else if let snapshot {
@@ -50,7 +58,7 @@ struct SidebarQuota: View {
             .disabled(loading == agent)
             .help("刷新本机 CLI 账户额度")
             .foregroundStyle(.secondary)
-            let rows = snapshot?.groups.count ?? (agent == .agy ? 2 : 1)
+            let rows = snapshot?.groups.count ?? 0
             ForEach(0..<rows, id: \.self) { index in
                 let group = snapshot?.groups[index]
                 HStack(spacing: 8) {
@@ -67,6 +75,7 @@ struct SidebarQuota: View {
         .task(id: request) {
             loading = nil
             guard request.active else { return }
+            snapshots[agent] = snapshot
             do {
                 try await Task.sleep(for: .milliseconds(400))
                 while !Task.isCancelled {
@@ -81,6 +90,7 @@ struct SidebarQuota: View {
                         let groups = try await QuotaGroup.loadLocal(agent)
                         try Task.checkCancellation()
                         snapshots[agent] = Snapshot(groups: groups, date: Date())
+                        UserDefaults.standard.set(try? JSONEncoder().encode(snapshots[agent]), forKey: key)
                         failed.remove(agent)
                         loading = nil
                     } catch {

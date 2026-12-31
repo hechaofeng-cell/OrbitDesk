@@ -215,6 +215,9 @@ public struct OpenAICompatibleAdapter: AgentProviderAdapter {
         if !request.profile.roleHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             messages.append(["role": "system", "content": request.profile.roleHint])
         }
+        for item in request.history where item.role == .user || item.role == .assistant {
+            messages.append(["role": item.role.rawValue, "content": item.text])
+        }
         messages.append([
             "role": "user",
             "content": PromptAttachmentFormatter.openAIUserContent(userMessage: request.prompt, attachments: request.attachments)

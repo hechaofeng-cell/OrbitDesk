@@ -245,6 +245,7 @@ public struct AgentProfile: Identifiable, Codable, Hashable, Sendable {
 
 /// Request sent into any `AgentProviderAdapter` for a single collaboration or direct turn.
 public struct ProviderTurnRequest: Sendable {
+    public var history: [ChatMessage] = []
     public var key: String
     public var profile: AgentProfile
     public var host: String

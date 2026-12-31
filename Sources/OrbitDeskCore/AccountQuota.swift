@@ -1,7 +1,7 @@
 import Foundation
 
-public struct QuotaGroup: Sendable {
-    public struct Window: Sendable {
+public struct QuotaGroup: Codable, Sendable {
+    public struct Window: Codable, Sendable {
         public let remaining: Double
         public let reset: Date?
     }

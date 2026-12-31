@@ -97,61 +97,22 @@ private struct AgentSidebarContent: View {
 
     var body: some View {
         @Bindable var model = model
-        @Bindable var activeWs = model.currentWorkspace
         VStack(spacing: 0) {
             // Codex-style Quiet Header Actions
             VStack(spacing: 6) {
-                // Compact Agent Switcher (Codex / Antigravity)
-                HStack(spacing: 6) {
-                    GlassSegments("Agent", selection: Binding(
-                        get: { model.target.agent },
-                        set: { model.switchTarget(AgentTarget(agent: $0, host: model.target.host)) }
-                    ), height: 30, title: \.displayName)
-
-                    let anyLoading = model.unifiedTargetsForCurrentAgent.contains { model.workspace(for: $0).isLoadingList }
-                    Button {
-                        for tgt in model.unifiedTargetsForCurrentAgent {
-                            Task { await model.loadThreads(for: tgt, more: false, force: true) }
-                        }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .frame(width: 24, height: 24)
-                            .rotationEffect(.degrees(anyLoading ? 360 : 0))
-                            .animation(anyLoading ? .linear(duration: 1).repeatForever(autoreverses: false) : .default, value: anyLoading)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(MacTheme.textSecondary)
-                    .macHover(cornerRadius: 6)
-                    .pointingHandCursor()
-                    .help("强制刷新全部会话列表 (⌘R)")
-                }
-
-                if !model.target.isRemote {
-                    SidebarQuota(agent: model.target.agent, visible: model.activeMode == .agent && model.showSidebar)
-                }
-
-                // Antigravity Data Source Picker (全部 / 桌面端 / CLI)
-                if model.target.agent == .agy {
-                    HStack(spacing: 6) {
-                        Text("数据源")
-                            .font(.system(size: 11))
-                            .foregroundStyle(MacTheme.textTertiary)
-                        GlassSegments("Antigravity 数据源", selection: Binding(
-                            get: { model.preferences.agyDataSource },
-                            set: { model.setAgyDataSource($0) }
-                        ), height: 26, title: \.label)
-                    }
-                    .help("「全部」合并桌面端 (~/.gemini/antigravity) 与 CLI (~/.gemini/antigravity-cli) 的会话")
-                }
+                DesktopHeader()
 
                 // Quiet Codex-style primary action rows (no bulky heavy blue block)
                 VStack(spacing: 2) {
                     SidebarActionRow(icon: "square.and.pencil", title: "新对话", shortcut: "⌘N") {
                         model.startNewChat()
                     }
-                    SidebarActionRow(icon: "folder.badge.plus", title: model.target.isRemote ? "打开远端项目…" : "打开本机项目…", shortcut: "⌘O") {
-                        model.chooseLocalProject()
+                    if let id = model.directID {
+                        SidebarActionRow(icon: "folder.badge.plus", title: "新建对话项目…", shortcut: "") { model.direct.newProject(id) }
+                    } else if !model.noChat {
+                        SidebarActionRow(icon: "folder.badge.plus", title: model.target.isRemote ? "打开远端项目…" : "打开本机项目…", shortcut: "⌘O") {
+                            model.chooseLocalProject()
+                        }
                     }
                     let sshTitle: String = {
                         if !model.connections.isEmpty {
@@ -179,12 +140,12 @@ private struct AgentSidebarContent: View {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 11))
                             .foregroundStyle(MacTheme.textTertiary)
-                        TextField("搜索项目、路径或对话", text: $activeWs.filterText)
+                        TextField("搜索项目、路径或对话", text: $model.sidebarQuery)
                             .textFieldStyle(.plain)
                             .font(.system(size: 12))
-                        if !activeWs.filterText.isEmpty {
+                        if !model.sidebarQuery.isEmpty {
                             Button {
-                                activeWs.filterText = ""
+                                model.sidebarQuery = ""
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.system(size: 11))
@@ -247,29 +208,25 @@ private struct AgentSidebarContent: View {
             // Unified Environment + Project + Thread Tree
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    // Active running & unsaved jobs across active workspace
-                    let jobs = activeWs.activeJobs
-                    if !jobs.isEmpty {
-                        Text("进行中与草稿")
-                            .font(MacTheme.sidebarGroupFont)
-                            .foregroundStyle(MacTheme.textTertiary)
-                            .padding(.horizontal, 12)
-                            .padding(.top, 8)
-                            .padding(.bottom, 2)
-
-                        ForEach(jobs) { job in
-                            activeJobRow(job, selected: activeWs.currentChatId == job.id) {
-                                activeWs.currentChatId = job.id
+                    ForEach(model.visibleTargets) { t in
+                        let ws = model.workspace(for: t)
+                        if !ws.activeJobs.isEmpty {
+                            Text("进行中与草稿 · " + t.agent.displayName).font(.caption).foregroundStyle(.secondary)
+                            ForEach(ws.activeJobs) { job in
+                                activeJobRow(job, selected: model.directID == nil && model.target == t && ws.currentChatId == job.id) {
+                                    model.switchTarget(t)
+                                    ws.currentChatId = job.id
+                                }
                             }
                         }
                     }
-
+                    DirectRows()
                     // Unified Tree: Local Mac + Every Connected SSH Host
-                    ForEach(model.unifiedTargetsForCurrentAgent) { envTarget in
+                    ForEach(model.treeRoots) { envTarget in
                         EnvironmentTreeSection(
                             envTarget: envTarget,
                             workspace: model.workspace(for: envTarget),
-                            isActiveEnvironment: model.target == envTarget,
+                            isActiveEnvironment: model.directID == nil && model.target.host == envTarget.host,
                             isCollapsed: collapsedEnvironments.contains(envTarget.id),
                             onToggleCollapse: {
                                 if collapsedEnvironments.contains(envTarget.id) {
@@ -375,7 +332,10 @@ private struct EnvironmentTreeSection: View {
     var body: some View {
         let missingCount = workspace.missingDirectoryCount
         let isRemoteConnected = !envTarget.isRemote || model.connections[envTarget.host] != nil
+        let targets = model.visibleTargets.filter { $0.host == envTarget.host && (!workspace.showArchived || $0.agent == .codex) }
+        let results = targets.map { ($0, model.projectFilterResult(for: $0)) }
         let filterResult = model.projectFilterResult(for: envTarget)
+        let projects = UnifiedProject.merge(results.map { ($0.0, $0.1.groups) })
 
         LazyVStack(alignment: .leading, spacing: 2) {
             // Environment Tree Header
@@ -411,7 +371,7 @@ private struct EnvironmentTreeSection: View {
                                 .foregroundStyle(isActiveEnvironment ? MacTheme.textPrimary : MacTheme.textSecondary)
                         }
 
-                        Text("· \(filterResult.visibleThreadCount)")
+                        Text("· \(results.reduce(0) { $0 + $1.1.visibleThreadCount })")
                             .font(.system(size: 11))
                             .foregroundStyle(MacTheme.textTertiary)
 
@@ -516,6 +476,12 @@ private struct EnvironmentTreeSection: View {
                     }
                 }
 
+                ForEach(targets.filter { $0 != envTarget }) { other in
+                    let ws = model.workspace(for: other)
+                    if !ws.listError.isEmpty || !ws.listNotice.isEmpty {
+                        Text(other.agent.displayName + " · " + ws.listError + ws.listNotice).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 10)
+                    }
+                }
                 if !workspace.listError.isEmpty {
                     Text(workspace.listError)
                         .font(.system(size: 11.5))
@@ -550,16 +516,18 @@ private struct EnvironmentTreeSection: View {
                     .padding(.vertical, 3)
                 }
 
-                let groups = filterResult.groups
-                let isSearching = !workspace.filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ForEach(groups) { group in
+                let groups = projects
+                let isSearching = !model.sidebarQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ForEach(groups) { project in
+                    let group = project.group
+                    let source = project.rows.first(where: { $0.target == model.target })?.target ?? project.rows.first?.target ?? envTarget
                     let isExpanded = isSearching || workspace.expandedProjects.contains(group.cwd)
                     ProjectGroupRow(
-                        envTarget: envTarget,
+                        envTarget: source,
                         group: group,
+                        rows: project.rows,
                         isArchivedView: workspace.showArchived,
                         isFolded: !isExpanded,
-                        activeThreadId: isActiveEnvironment ? workspace.currentChat.threadId : nil,
                         onToggleFold: {
                             withAnimation(.snappy(duration: 0.16)) {
                                 if workspace.expandedProjects.contains(group.cwd) {
@@ -570,19 +538,13 @@ private struct EnvironmentTreeSection: View {
                             }
                         },
                         onNewChat: {
-                            model.switchTarget(envTarget)
+                            model.switchTarget(source)
                             model.startNewChat(in: group.cwd)
                         },
                         onOpenProjectTree: {
-                            model.switchTarget(envTarget)
-                            if workspace.currentChat.cwd != group.cwd {
-                                model.startNewChat(in: group.cwd)
-                            }
+                            model.switchTarget(source)
+                            if model.currentWorkspace.currentChat.cwd != group.cwd { model.startNewChat(in: group.cwd) }
                             model.openFileInInspector(".")
-                        },
-                        onSelectThread: { thread in
-                            model.switchTarget(envTarget)
-                            model.openThread(thread)
                         }
                     )
                 }
@@ -634,6 +596,10 @@ private struct EnvironmentTreeSection: View {
                     .help("点按打开项目筛选，可预览或恢复被隐藏的目录")
                 }
 
+                ForEach(targets.filter { $0 != envTarget && model.workspace(for: $0).cursor != nil }) { other in
+                    Button("加载更多 " + other.agent.displayName) { Task { await model.loadThreads(for: other, more: true) } }
+                        .disabled(model.workspace(for: other).isLoadingList)
+                }
                 if workspace.cursor != nil {
                     Button {
                         Task { await model.loadThreads(for: envTarget, more: true) }
@@ -658,20 +624,20 @@ private struct ProjectGroupRow: View {
     @Environment(AppModel.self) private var model
     let envTarget: AgentTarget
     let group: ProjectGroup
+    let rows: [SourcedThread]
     let isArchivedView: Bool
     let isFolded: Bool
-    let activeThreadId: String?
     let onToggleFold: () -> Void
     let onNewChat: () -> Void
     let onOpenProjectTree: () -> Void
-    let onSelectThread: (ThreadSummary) -> Void
+
 
     @State private var groupHovered = false
 
     private var cwd: String { group.cwd }
     private var folderName: String { group.folderName }
     private var existsOnDisk: Bool { group.existsOnDisk }
-    private var threads: [ThreadSummary] { group.items }
+    private var threads: [SourcedThread] { rows }
 
     var body: some View {
         let isPreviewHidden = model.showAllProjectsOverride && (group.isExplicitlyHidden || group.isTempOrScratch)
@@ -789,14 +755,24 @@ private struct ProjectGroupRow: View {
             .padding(.horizontal, 6)
 
             if !isFolded {
-                ForEach(threads) { thread in
-                    ThreadListRow(
-                        envTarget: envTarget,
-                        thread: thread,
-                        isArchivedView: isArchivedView,
-                        isSelected: activeThreadId == thread.id,
-                        onSelect: { onSelectThread(thread) }
-                    )
+                ForEach(rows) { row in
+                    HStack(spacing: 0) {
+                        if model.visibleTargets.filter({ $0.host == envTarget.host }).count > 1 {
+                            Circle().fill(row.target.agent == .codex ? Color.blue : .purple)
+                                .frame(width: 6, height: 6).padding(.leading, 9).help(row.target.agent.displayName)
+                        }
+                        ThreadListRow(
+                            envTarget: row.target,
+                            thread: row.thread,
+                            isArchivedView: isArchivedView,
+                            isSelected: model.directID == nil && model.target == row.target && model.currentWorkspace.currentChat.threadId == row.thread.id,
+                            onSelect: {
+                                model.switchTarget(row.target)
+                                model.workspace(for: row.target).expandedProjects.insert(group.cwd)
+                                model.openThread(row.thread)
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -854,13 +830,13 @@ private struct ProjectGroupRow: View {
         }
         if !threads.isEmpty {
             Divider()
-            if envTarget.agent == .codex && !isArchivedView {
-                Button("归档该项目全部会话（\(threads.count) 条）") {
-                    model.archiveProjectThreads(cwd: cwd, in: envTarget)
+            ForEach(Array(Set(rows.map(\.target))).sorted { $0.id < $1.id }) { source in
+                if source.agent == .codex && !isArchivedView {
+                    Button("归档此项目的 Codex 会话") { model.archiveProjectThreads(cwd: cwd, in: source) }
                 }
-            }
-            Button("永久删除该项目全部历史记录（\(threads.count) 条）", role: .destructive) {
-                model.deleteProjectThreads(cwd: cwd, in: envTarget)
+                Button("永久删除此项目的 \(source.agent.displayName) 历史", role: .destructive) {
+                    model.deleteProjectThreads(cwd: cwd, in: source)
+                }
             }
         }
     }

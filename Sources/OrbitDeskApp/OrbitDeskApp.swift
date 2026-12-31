@@ -203,7 +203,7 @@ struct OrbitDeskApp: App {
                 Divider()
 
                 Button("刷新会话列表") {
-                    for tgt in model.unifiedTargetsForCurrentAgent {
+                    for tgt in model.desktopTargets {
                         Task { await model.loadThreads(for: tgt, more: false, force: true) }
                     }
                 }
@@ -214,12 +214,14 @@ struct OrbitDeskApp: App {
                     model.switchTarget(AgentTarget(agent: .codex, host: model.target.host))
                 }
                 .keyboardShortcut("1", modifiers: .command)
+                .disabled(!model.allows(.codex, host: model.target.host))
 
                 Button("切换到 Antigravity") {
                     model.activeMode = .agent
                     model.switchTarget(AgentTarget(agent: .agy, host: model.target.host))
                 }
                 .keyboardShortcut("2", modifiers: .command)
+                .disabled(!model.allows(.agy, host: model.target.host))
             }
         }
 

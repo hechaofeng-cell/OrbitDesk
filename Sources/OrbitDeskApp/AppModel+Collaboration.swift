@@ -6,7 +6,7 @@ extension AppModel {
     // MARK: - Agent Profile & Plugin Management
 
     var enabledAgentProfiles: [AgentProfile] {
-        agentProfiles.filter(\.isEnabled)
+        profiles(host: "")
     }
 
     func agentProfile(for id: String) -> AgentProfile? {
@@ -15,6 +15,8 @@ extension AppModel {
 
     func reloadAgentProfiles() {
         agentProfiles = pluginStore.allProfiles()
+        sidebarFilter = nil
+        reconcileDesktop()
     }
 
     func saveAgentProfile(_ profile: AgentProfile) {
@@ -31,14 +33,11 @@ extension AppModel {
         do {
             try pluginStore.delete(id: id)
             reloadAgentProfiles()
-            // Remove from rooms while keeping at least built-in defaults if room becomes empty
+            // Never assign old room transcripts to an unrelated provider.
             var changed = false
             for idx in collabRooms.indices {
                 if collabRooms[idx].participantIds.contains(id) {
                     collabRooms[idx].participantIds.removeAll { $0 == id }
-                    if collabRooms[idx].participantIds.isEmpty {
-                        collabRooms[idx].participantIds = [AgentProfile.builtInAntigravityID, AgentProfile.builtInCodexID]
-                    }
                     changed = true
                 }
             }
@@ -77,7 +76,7 @@ extension AppModel {
                 title: "默认协作室",
                 host: "",
                 cwd: defaultLocalProject,
-                participantIds: [AgentProfile.builtInAntigravityID, AgentProfile.builtInCodexID]
+                participantIds: defaultParticipants(host: "")
             )
             collabRooms = [initial]
             selectedCollabRoomId = initial.id
@@ -110,11 +109,12 @@ extension AppModel {
             title: title ?? folderLabel,
             host: host,
             cwd: resolvedCwd,
-            participantIds: participantIds ?? [AgentProfile.builtInAntigravityID, AgentProfile.builtInCodexID]
+            participantIds: participantIds ?? defaultParticipants(host: host)
         )
         if !resolvedCwd.isEmpty {
             grantRoot(host: host, cwd: resolvedCwd)
         }
+        showRoomHome = false
         collabRooms.insert(room, at: 0)
         selectedCollabRoomId = room.id
         activeMode = .collab
@@ -247,9 +247,15 @@ extension AppModel {
         persistCollabRooms()
     }
 
+    func defaultParticipants(host: String) -> [String] {
+        let profiles = profiles(host: host)
+        let native = profiles.filter(\.isBuiltIn).map(\.id).reversed()
+        return native.isEmpty ? Array(profiles.prefix(1)).map(\.id) : Array(native)
+    }
+
     func roomParticipants(for room: CollabRoom) -> [AgentProfile] {
         room.participantIds.compactMap { id in
-            agentProfiles.first(where: { $0.id == id && $0.isEnabled })
+            profiles(host: room.host).first(where: { $0.id == id })
         }
     }
 

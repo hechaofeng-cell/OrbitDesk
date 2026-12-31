@@ -4,6 +4,8 @@ import SwiftUI
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @AppStorage("desktop.preferred") private var preferred = ""
+    @AppStorage("desktop.remember") private var remember = true
     @State private var editingProfile: AgentProfile?
 
     var body: some View {
@@ -130,6 +132,14 @@ struct SettingsView: View {
 
     private var pluginsTab: some View {
         Form {
+            Section("普通对话") {
+                Picker("默认助手", selection: $preferred) {
+                    Text("自动选择").tag("")
+                    ForEach(model.chatProfiles) { Text($0.name).tag($0.id) }
+                }
+                Toggle("记住上次选择的助手", isOn: $remember)
+                Button("重新检测本机助手") { model.detectAgents(); model.reconcileDesktop() }
+            }
             Section("内置智能体") {
                 ForEach(model.agentProfiles.filter(\.isBuiltIn)) { p in
                     HStack(spacing: 8) {
@@ -149,17 +159,17 @@ struct SettingsView: View {
                                 .foregroundStyle(MacTheme.textSecondary)
                         }
                         Spacer()
-                        Text(p.protocolKind.shortBadge)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(MacTheme.textSecondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(MacTheme.subtleFill, in: Capsule())
+                        if let k = p.builtInAgentKind {
+                            Text(model.detected.contains(k) ? "已检测到" : "未检测到").font(.caption).foregroundStyle(.secondary)
+                            Picker(p.name, selection: Binding(get: { model.mode(k) }, set: { model.changeMode(k, $0) })) {
+                                ForEach(AvailabilityMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                            }.labelsHidden().frame(width: 86)
+                        }
                     }
                 }
             }
 
-            Section("外部智能体扩展接口（可在「协作」窗口直接 @ 调用）") {
+            Section("外部接口 · 兼容 API 可独立对话，ACP / CLI 可参与协作") {
                 let custom = model.agentProfiles.filter { !$0.isBuiltIn }
                 if custom.isEmpty {
                     Text("暂未添加外部智能体。可通过下方模板接入 Ollama、OpenAI 兼容 API、任意 ACP 协议或命令行 CLI 智能体。")
@@ -320,6 +330,8 @@ struct SettingsView: View {
 
 private struct AgentProfileEditorSheet: View {
     @State private var draft: AgentProfile
+    @State private var testing = false
+    @State private var testResult = ""
     @State private var argumentsText: String
     let onSave: (AgentProfile) -> Void
     let onCancel: () -> Void
@@ -392,6 +404,22 @@ private struct AgentProfileEditorSheet: View {
 
             HStack {
                 Spacer()
+                if draft.protocolKind == .openAICompatible {
+                    Text(testResult).font(.caption).lineLimit(2)
+                    Button(testing ? "测试中…" : "测试连接") {
+                        let p = draft
+                        testing = true
+                        Task {
+                            defer { testing = false }
+                            do {
+                                let result = try await AgentProviderRegistry.shared.runTurn(
+                                    ProviderTurnRequest(profile: p, cwd: "", prompt: "Reply only OK"),
+                                    onEvent: { _ in }, onConfirm: { _ in false })
+                                testResult = result.fullText.isEmpty ? "未返回文本" : "连接成功"
+                            } catch { testResult = "连接失败，请检查地址、模型和凭据" }
+                        }
+                    }.disabled(testing).help("向当前地址发送一次简短测试请求，可能产生费用")
+                }
                 Button("取消") { onCancel() }
                 Button("保存智能体") {
                     var final = draft
