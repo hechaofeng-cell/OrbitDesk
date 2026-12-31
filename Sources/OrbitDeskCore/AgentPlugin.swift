@@ -298,14 +298,17 @@ public enum ProviderStreamEvent: Sendable {
     case session(String)
     case chunk(String)
     case tool(String)
+    case activity(ToolActivity)
     case file(String)
 }
 
 public struct ProviderTurnResult: Sendable {
+    public var usage: ReplyUsage?
     public var sessionId: String?
     public var fullText: String
 
-    public init(sessionId: String? = nil, fullText: String) {
+    public init(sessionId: String? = nil, fullText: String, usage: ReplyUsage? = nil) {
+        self.usage = usage
         self.sessionId = sessionId
         self.fullText = fullText
     }

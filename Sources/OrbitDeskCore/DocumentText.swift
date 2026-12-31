@@ -78,7 +78,8 @@ public enum DocumentText {
             return ""
         }
         // Reject URL schemes other than file:///
-        if let schemeRange = value.range(of: #"^[a-zA-Z][a-zA-Z0-9+.-]*:"#, options: .regularExpression) {
+        if value.range(of: #"^[A-Za-z0-9_.+-]+\.[A-Za-z0-9]+:\d+(?::\d+)?$"#, options: .regularExpression) == nil,
+           let schemeRange = value.range(of: #"^[a-zA-Z][a-zA-Z0-9+.-]*:"#, options: .regularExpression) {
             let prefix = value[schemeRange].lowercased()
             if prefix != "file:" || !value.lowercased().hasPrefix("file:///") {
                 return ""

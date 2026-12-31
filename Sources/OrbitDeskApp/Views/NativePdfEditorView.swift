@@ -37,6 +37,7 @@ struct PdfEdit: Identifiable {
 
 struct NativePdfEditorView: View {
     let bytes: Data
+    @Binding var edits: [PdfEdit]
     let handle: DocumentEditorHandle
     let onChanged: (Bool) -> Void
     let onAskAI: (String) -> Void
@@ -47,7 +48,6 @@ struct NativePdfEditorView: View {
     @State private var zoomScale: CGFloat = 1.0
     @State private var tool: PdfTool = .read
     @State private var textDraft: String = ""
-    @State private var edits: [PdfEdit] = []
     @State private var activeDraftEdit: PdfEdit?
     @State private var pdfViewBox = PDFViewBox()
 
@@ -259,6 +259,10 @@ struct NativePdfEditorView: View {
             loadDocument()
             registerHandle()
         }
+        .onDisappear {
+            handle.serialize = nil
+            handle.requestSelection = nil
+        }
     }
 
     private func loadDocument() {
@@ -271,7 +275,7 @@ struct NativePdfEditorView: View {
             return
         }
         document = doc
-        currentPageIndex = 0
+        currentPageIndex = visiblePageIndices.first ?? 0
     }
 
     private func registerHandle() {
@@ -280,7 +284,10 @@ struct NativePdfEditorView: View {
             onAskAI(selected)
         }
         handle.serialize = {
-            try serializeFlattenedPdf()
+            let changes = edits
+            return try await Task.detached(priority: .userInitiated) { [bytes] in
+                try Self.serializeFlattenedPdf(bytes: bytes, edits: changes)
+            }.value
         }
     }
 
@@ -302,7 +309,7 @@ struct NativePdfEditorView: View {
         }
     }
 
-    private func serializeFlattenedPdf() throws -> Data {
+    nonisolated private static func serializeFlattenedPdf(bytes: Data, edits: [PdfEdit]) throws -> Data {
         guard let doc = PDFDocument(data: bytes) else {
             throw CoreError("无法重新读取原始 PDF。")
         }
@@ -339,7 +346,7 @@ struct NativePdfEditorView: View {
         return data
     }
 
-    private func renderFlattenedPage(_ page: PDFPage, edits: [PdfEdit]) throws -> PDFPage {
+    nonisolated private static func renderFlattenedPage(_ page: PDFPage, edits: [PdfEdit]) throws -> PDFPage {
         let cropBox = page.bounds(for: .cropBox)
         let isRotated = page.rotation % 180 != 0
         let width = isRotated ? cropBox.height : cropBox.width

@@ -4,6 +4,7 @@ import SwiftUI
 /// Codex-inspired ultra-clean macOS vibrancy sidebar with unified Local + SSH environment tree,
 /// real directory paths, missing-folder badges, and one-click archive/delete cleanup.
 struct SidebarView: View {
+    @Environment(\.openWindow) private var openWindow
     @Environment(AppModel.self) private var model
     @State private var visitedModes: Set<WorkspaceMode> = [.agent]
 
@@ -49,6 +50,17 @@ struct SidebarView: View {
             Divider().opacity(0.45)
 
             HStack(spacing: 4) {
+                Button {
+                    openWindow(id: "scheduled-jobs")
+                } label: {
+                    Label("定时任务", systemImage: "clock.arrow.circlepath")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .macHover(cornerRadius: 7)
+                }
+                .buttonStyle(.plain)
+                .pointingHandCursor()
                 SettingsLink {
                     HStack(spacing: 8) {
                         Image(systemName: "gearshape")
@@ -113,6 +125,10 @@ private struct AgentSidebarContent: View {
                     .macHover(cornerRadius: 6)
                     .pointingHandCursor()
                     .help("强制刷新全部会话列表 (⌘R)")
+                }
+
+                if !model.target.isRemote {
+                    SidebarQuota(agent: model.target.agent, visible: model.activeMode == .agent && model.showSidebar)
                 }
 
                 // Antigravity Data Source Picker (全部 / 桌面端 / CLI)

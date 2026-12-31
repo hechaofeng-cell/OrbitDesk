@@ -468,6 +468,7 @@ public enum WorkbenchStorage {
         proc.arguments = ["-q", "-y", "-MM", "-T", temp.path, "-@"]
         let input = Pipe()
         proc.standardInput = input
+        try input.fileHandleForWriting.protectPipeWrites()
         try proc.run()
         do {
             try input.fileHandleForWriting.write(contentsOf: list)

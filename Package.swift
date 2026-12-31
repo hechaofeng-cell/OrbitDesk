@@ -9,6 +9,7 @@ let package = Package(
     ],
     products: [
         .library(name: "OrbitDeskCore", targets: ["OrbitDeskCore"]),
+        .executable(name: "OrbitDeskScheduler", targets: ["OrbitDeskScheduler"]),
         .executable(name: "OrbitDesk", targets: ["OrbitDeskApp"])
     ],
     targets: [
@@ -16,6 +17,7 @@ let package = Package(
             name: "OrbitDeskCore",
             path: "Sources/OrbitDeskCore"
         ),
+        .executableTarget(name: "OrbitDeskScheduler", dependencies: ["OrbitDeskCore"]),
         .executableTarget(
             name: "OrbitDeskApp",
             dependencies: ["OrbitDeskCore"],

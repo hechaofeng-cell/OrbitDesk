@@ -286,26 +286,8 @@ public actor RemoteManager {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
                 proc.arguments = args
-                let inPipe = Pipe()
-                let outPipe = Pipe()
-                proc.standardInput = inPipe
-                proc.standardOutput = outPipe
-                proc.standardError = Pipe()
-
-                let timer = Task {
-                    try? await Task.sleep(nanoseconds: 15_000_000_000)
-                    if !Task.isCancelled, proc.isRunning { proc.terminate() }
-                }
-
                 do {
-                    try proc.run()
-                    if let payload = (cwd + "\n").data(using: .utf8) {
-                        inPipe.fileHandleForWriting.write(payload)
-                    }
-                    try? inPipe.fileHandleForWriting.close()
-                    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    proc.waitUntilExit()
-                    timer.cancel()
+                    let data = try BoundedProcess().run(proc, input: Data((cwd + "\n").utf8), timeout: 15).out
                     if proc.terminationStatus != 0 {
                         let msg = proc.terminationStatus == 3 ? "目录不存在或无访问权限。" : "未能读取目录，请检查连接。"
                         continuation.resume(throwing: CoreError(msg))
@@ -315,7 +297,6 @@ public actor RemoteManager {
                     let parsed = try SSHConfig.parseFolders(text)
                     continuation.resume(returning: parsed)
                 } catch {
-                    timer.cancel()
                     continuation.resume(throwing: error)
                 }
             }

@@ -388,7 +388,7 @@ struct NotesDetailView: View {
                             } else if note.isLinkedToAppleNotes {
                                 Menu {
                                     Button {
-                                        if isDirty { saveCurrentNote(note) }
+                                        if isDirty { saveCurrentNote(note); guard !isDirty else { return } }
                                         let target = model.notes.first(where: { $0.relativePath == note.relativePath }) ?? note
                                         Task { await model.appleNotes.syncNote(target, model: model) }
                                     } label: {
@@ -426,7 +426,7 @@ struct NotesDetailView: View {
                                 .help("此笔记已与 Apple 备忘录「OrbitDesk」文件夹双向关联")
                             } else {
                                 Button {
-                                    if isDirty { saveCurrentNote(note) }
+                                    if isDirty { saveCurrentNote(note); guard !isDirty else { return } }
                                     let target = model.notes.first(where: { $0.relativePath == note.relativePath }) ?? note
                                     Task { await model.appleNotes.linkNote(target, model: model) }
                                 } label: {
@@ -525,12 +525,13 @@ struct NotesDetailView: View {
                         .frame(minWidth: 200, idealWidth: 230, maxWidth: 290, maxHeight: .infinity)
                 }
             }
-            .onAppear { syncDraft(from: note) }
+            .onAppear { if !isDirty || loadedPath != note.relativePath { syncDraft(from: note) } }
             .onChange(of: isDirty) { _, dirty in
                 model.unsavedNotePath = dirty ? loadedPath : nil
             }
-            .onDisappear { model.unsavedNotePath = nil }
+            .onDisappear { flushDraft() }
             .onChange(of: note.relativePath) { _, _ in
+                flushDraft()
                 syncDraft(from: note)
             }
             .onChange(of: note.appleNoteSyncedAt) { _, _ in
@@ -587,6 +588,7 @@ struct NotesDetailView: View {
                 }
             }
         )
+        .id(loadedPath)
         .background(MacTheme.canvasBackground)
     }
 
@@ -785,13 +787,24 @@ struct NotesDetailView: View {
         .background(MacTheme.windowBackground.opacity(0.55))
     }
 
-    private func syncDraft(from note: NoteItem) {
+    private func flushDraft() {
+        defer { model.unsavedNotePath = nil }
+        guard isDirty, let base = model.notes.first(where: { $0.relativePath == loadedPath }) else { return }
+        let draft = currentDraftNote(from: base)
+        model.recoveredNoteDrafts[loadedPath] = draft
+        saveCurrentNote(base)
+    }
+
+    private func syncDraft(from original: NoteItem) {
+        let recovered = model.recoveredNoteDrafts[original.relativePath]
+        let note = recovered ?? original
         loadedPath = note.relativePath
         draftTitle = note.title
         draftBody = note.body
         draftTagsText = note.tags.joined(separator: ", ")
         draftPinned = note.pinned
-        isDirty = false
+        isDirty = recovered != nil
+        model.unsavedNotePath = isDirty ? loadedPath : nil
     }
 
     private func currentDraftNote(from base: NoteItem) -> NoteItem {
@@ -810,7 +823,11 @@ struct NotesDetailView: View {
     private func saveCurrentNote(_ base: NoteItem) {
         guard loadedPath == base.relativePath else { return }
         let updated = currentDraftNote(from: base)
-        if model.saveNote(updated) { isDirty = false }
+        if model.saveNote(updated) {
+            model.recoveredNoteDrafts[loadedPath] = nil
+            if model.unsavedNotePath == loadedPath { model.unsavedNotePath = nil }
+            isDirty = false
+        }
     }
 
     private func rewriteWikiLinksForMarkdown(_ text: String) -> String {
@@ -1062,7 +1079,7 @@ private struct NoteMarkdownTextView: NSViewRepresentable {
         tv.isAutomaticQuoteSubstitutionEnabled = false
         tv.isAutomaticDashSubstitutionEnabled = false
         tv.registerForDraggedTypes([.fileURL, .string])
-        tv.string = text
+        tv.replaceDraft(text)
 
         scrollView.documentView = tv
         return scrollView
@@ -1074,7 +1091,7 @@ private struct NoteMarkdownTextView: NSViewRepresentable {
 
         if tv.string != text {
             let savedSelection = tv.selectedRange()
-            tv.string = text
+            tv.replaceDraft(text)
             let clampedLoc = min(savedSelection.location, (text as NSString).length)
             tv.setSelectedRange(NSRange(location: clampedLoc, length: 0))
         }
@@ -1115,6 +1132,14 @@ private struct NoteMarkdownTextView: NSViewRepresentable {
     }
 
     final class NoteEditorNSTextView: NSTextView {
+        private let editHistory = UndoManager()
+        override var undoManager: UndoManager? { editHistory }
+
+        func replaceDraft(_ value: String) {
+            breakUndoCoalescing()
+            string = value
+            editHistory.removeAllActions()
+        }
         weak var coordinator: Coordinator?
 
         private static let imagePasteboardTypes: [NSPasteboard.PasteboardType] = [

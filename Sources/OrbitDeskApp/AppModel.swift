@@ -47,14 +47,28 @@ enum TodoSmartFilter: String, CaseIterable, Identifiable {
 final class ChatState: Identifiable {
     let id: String
     var threadId: String?
-    var cwd: String
+    var cwd: String {
+        didSet {
+            if oldValue != cwd {
+                openTabs = []
+                activeTab = nil
+            }
+        }
+    }
     var title: String
     var draft: String = ""
     var pendingAttachments: [PromptAttachment] = []
+    var loadingAttachments = 0
     var messages: [ChatMessage] = [] {
         didSet { cachedTurns = nil }
     }
     @ObservationIgnored private var cachedTurns: [ConversationTurnPreview]?
+    func applyHistory(_ history: [ChatMessage], outline: [ConversationTurnPreview]) {
+        messages = history
+        cachedTurns = outline
+        hasLoadedHistory = true
+    }
+
     var turns: [ConversationTurnPreview] {
         // Register the dependency on cache hits, too.
         let snapshot = messages
@@ -79,7 +93,14 @@ final class ChatState: Identifiable {
     var inspectorOpen: Bool = false
     var inspectorExpanded: Bool = false
     var showFileTree: Bool = true
-    var openTabs: [String] = []
+    private(set) var panes: [String: DocumentPaneState] = [:]
+    var openTabs: [String] = [] {
+        didSet {
+            panes = panes.filter { openTabs.contains($0.key) }
+            for tab in openTabs where panes[tab] == nil { panes[tab] = DocumentPaneState() }
+            dirtyTabs.formIntersection(openTabs)
+        }
+    }
     var activeTab: String?
     var dirtyTabs: Set<String> = []
 
@@ -182,8 +203,8 @@ final class TargetWorkspace: Identifiable {
                 var next: [String: Bool] = [:]
                 next.reserveCapacity(uniqueCwds.count)
                 for cwd in uniqueCwds {
-                    // Never probe arbitrary historical paths while building the sidebar.
-                    guard cwd.hasPrefix(NSHomeDirectory() + "/Library/Application Support/OrbitDesk/"),
+                    // Avoid triggering network mounts from arbitrary historical paths.
+                    guard cwd.hasPrefix(NSHomeDirectory() + "/"),
                           !cwd.split(separator: "/").contains("..") else { continue }
                     var isDir: ObjCBool = false
                     next[cwd] = !cwd.isEmpty && fm.fileExists(atPath: cwd, isDirectory: &isDir) && isDir.boolValue
@@ -255,6 +276,7 @@ final class AppModel {
         }
     }
     var unsavedNotePath: String?
+    var recoveredNoteDrafts: [String: NoteItem] = [:]
     private(set) var workbenchReady = false
     private(set) var loadingWorkbench = false
     private var createAfterLoad: (String, String)?
@@ -283,6 +305,7 @@ final class AppModel {
     var collabRoomsLoaded: Bool = false
     var selectedCollabRoomId: UUID?
     var collabDrafts: [UUID: String] = [:]
+    var collabAttachmentLoads: [UUID: Int] = [:]
     var collabPendingAttachments: [UUID: [PromptAttachment]] = [:]
     var collabInspectorStates: [UUID: ChatState] = [:]
     var collabRunningAgents: [UUID: Set<String>] = [:]
@@ -398,7 +421,7 @@ final class AppModel {
     // MARK: - Local Knowledge Notes, Todos & ZIP Backup
 
     func reloadWorkbenchData(from destination: String? = nil) {
-        guard unsavedNotePath == nil else {
+        guard unsavedNotePath == nil, recoveredNoteDrafts.isEmpty else {
             globalError = "请先保存当前笔记，再切换或重新读取工作区。"
             return
         }
@@ -406,6 +429,7 @@ final class AppModel {
             globalError = "正在加载或同步，请稍后重试。"
             return
         }
+        flushTodoEdits()
         loadingWorkbench = true
         let dir = destination ?? preferences.workspaceDirectory
         Task { @MainActor [weak self] in
@@ -550,6 +574,7 @@ final class AppModel {
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         do {
             try WorkbenchStorage.deleteNote(relativePath: note.relativePath, workspacePath: preferences.workspaceDirectory)
+            recoveredNoteDrafts[note.relativePath] = nil
             notes.removeAll { $0.relativePath == note.relativePath }
             if selectedNotePath == note.relativePath {
                 selectedNotePath = notes.first?.relativePath
@@ -592,15 +617,15 @@ final class AppModel {
 
         // Also attach any local images referenced in the note so remote/local agents can see them directly!
         let imageRefs = WorkbenchStorage.extractReferencedImagePaths(from: note.body)
+        var urls = [URL]()
         for ref in imageRefs.prefix(6) {
             if let imgURL = WorkbenchStorage.resolveNoteImageURL(
                 ref,
                 workspacePath: preferences.workspaceDirectory,
                 noteRelativePath: note.relativePath
-            ), let att = try? PromptAttachmentLoader.load(from: imgURL) {
-                chat.pendingAttachments.append(att)
-            }
+            ) { urls.append(imgURL) }
         }
+        if !urls.isEmpty { attachFilesToCurrentChat(urls) }
         activeMode = .agent
     }
 
@@ -677,7 +702,11 @@ final class AppModel {
         var next = item
         next.updatedAt = Date()
         todos[idx] = next
-        persistTodos()
+        pendingTodoSave?.cancel()
+        pendingTodoSave = Task {
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            persistTodos()
+        }
     }
 
     func deleteTodo(_ id: UUID) {
@@ -713,7 +742,15 @@ final class AppModel {
         persistTodos()
     }
 
+    private var pendingTodoSave: Task<Void, Never>?
+
+    func flushTodoEdits() {
+        if pendingTodoSave != nil { persistTodos() }
+    }
+
     private func persistTodos() {
+        pendingTodoSave?.cancel()
+        pendingTodoSave = nil
         do {
             try WorkbenchStorage.saveTodos(todos, workspacePath: preferences.workspaceDirectory)
             reminders.schedule()
@@ -736,6 +773,7 @@ final class AppModel {
     }
 
     func exportWorkspaceZipBackup() {
+        flushTodoEdits()
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         let stamp = formatter.string(from: Date())
@@ -1064,22 +1102,28 @@ final class AppModel {
 
     func attachFilesToCurrentChat(_ urls: [URL]) {
         let chat = currentWorkspace.currentChat
-        var added = 0
-        var lastError = ""
-        for url in urls {
-            do {
-                let att = try PromptAttachmentLoader.load(from: url)
-                chat.pendingAttachments.append(att)
-                added += 1
-            } catch {
-                lastError = error.localizedDescription
+        chat.loadingAttachments += 1
+        Task {
+            defer { chat.loadingAttachments -= 1 }
+            var added = 0
+            var lastError = ""
+            for url in urls {
+                do {
+                    let att = try await Task.detached(priority: .userInitiated) {
+                        try PromptAttachmentLoader.load(from: url)
+                    }.value
+                    chat.pendingAttachments.append(att)
+                    added += 1
+                } catch {
+                    lastError = error.localizedDescription
+                }
             }
-        }
-        if added > 0 {
-            statusBanner = "已添加 \(added) 个附件（不写入远端磁盘）"
-        }
-        if !lastError.isEmpty {
-            globalError = lastError
+            if added > 0 {
+                statusBanner = "已添加 \(added) 个附件（不写入远端磁盘）"
+            }
+            if !lastError.isEmpty {
+                globalError = lastError
+            }
         }
     }
 
@@ -1110,22 +1154,29 @@ final class AppModel {
     }
 
     func attachFilesToCollabRoom(_ urls: [URL], roomId: UUID) {
-        var added = 0
-        var lastError = ""
-        for url in urls {
-            do {
-                let att = try PromptAttachmentLoader.load(from: url)
-                collabPendingAttachments[roomId, default: []].append(att)
-                added += 1
-            } catch {
-                lastError = error.localizedDescription
+        collabAttachmentLoads[roomId, default: 0] += 1
+        Task {
+            defer { collabAttachmentLoads[roomId, default: 1] -= 1 }
+            var added = 0
+            var lastError = ""
+            for url in urls {
+                do {
+                    let att = try await Task.detached(priority: .userInitiated) {
+                        try PromptAttachmentLoader.load(from: url)
+                    }.value
+                    guard collabRooms.contains(where: { $0.id == roomId }) else { return }
+                    collabPendingAttachments[roomId, default: []].append(att)
+                    added += 1
+                } catch {
+                    lastError = error.localizedDescription
+                }
             }
-        }
-        if added > 0 {
-            statusBanner = "已为协作室添加 \(added) 个附件（不写入远端磁盘）"
-        }
-        if !lastError.isEmpty {
-            globalError = lastError
+            if added > 0 {
+                statusBanner = "已为协作室添加 \(added) 个附件（不写入远端磁盘）"
+            }
+            if !lastError.isEmpty {
+                globalError = lastError
+            }
         }
     }
 
@@ -1201,7 +1252,7 @@ final class AppModel {
                 do {
                     _ = try await self.ensureRemoteConnected(host: host, persistHost: false)
                 } catch {
-                    // Stay quiet on startup if user is away from LAN; keep error for tooltip/sheet inspection.
+                    // Surface startup errors without stealing focus.
                     self.autoConnectErrors[host] = error.localizedDescription
                 }
             }
@@ -1216,8 +1267,10 @@ final class AppModel {
         guard !trimmed.isEmpty else {
             throw CoreError("未指定远端 SSH 主机。")
         }
+        try Task.checkCancellation()
         if let existing = connections[trimmed],
            (try? await remoteManager.socket(for: trimmed)) != nil {
+            try Task.checkCancellation()
             if persistHost { rememberSSHHost(trimmed) }
             return existing
         }
@@ -1226,6 +1279,7 @@ final class AppModel {
         defer { connectingSSHHosts.remove(trimmed) }
 
         let info = try await remoteManager.connect(host: trimmed)
+        try Task.checkCancellation()
         connections[trimmed] = info
         autoConnectErrors.removeValue(forKey: trimmed)
         if persistHost {
@@ -1255,6 +1309,7 @@ final class AppModel {
         connectingSSHHosts.insert(trimmed)
         defer { connectingSSHHosts.remove(trimmed) }
         let info = try await remoteManager.connect(host: trimmed)
+        try Task.checkCancellation()
         connections[trimmed] = info
         autoConnectErrors.removeValue(forKey: trimmed)
         rememberSSHHost(trimmed)
@@ -1282,10 +1337,11 @@ final class AppModel {
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
+        for room in collabRooms where room.host == host && isCollabRoomBusy(room.id) { stopCollabRoom(room.id) }
         forgetSSHHost(host)
         for (key, sessionHost) in sessionHosts where sessionHost == host {
             sends[key]?.cancel()
-        activeSessions[key]?.close(reason: "已取消")
+            activeSessions[key]?.close(reason: "已取消")
         }
         Task {
             await agentPool.invalidate(host: host)
@@ -1588,6 +1644,12 @@ final class AppModel {
         let tgt = target
         if !fork, let prev = activeReadTasks[tgt], prev.chatId != chat.id || reload {
             prev.task.cancel()
+            // A rapid A → B → A must be able to start A again before cancellation completes.
+            if let old = ws.chats[prev.chatId], old.activeRunKey == prev.runKey {
+                old.activeRunKey = nil
+                old.isLoading = false
+                old.status = ""
+            }
             activeReadTasks.removeValue(forKey: tgt)
         }
 
@@ -1601,6 +1663,7 @@ final class AppModel {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
+                if fork { self.sends.removeValue(forKey: runKey) }
                 if self.activeReadTasks[tgt]?.runKey == runKey {
                     self.activeReadTasks.removeValue(forKey: tgt)
                 }
@@ -1617,6 +1680,14 @@ final class AppModel {
                 let res = try await self.runPooledAgentRequest(
                     AgentRequest(key: runKey, target: tgt, action: action, agyDataDir: resolvedDataDir)
                 )
+                guard !Task.isCancelled, chat.activeRunKey == runKey else { return }
+                let (history, outline) = await Task.detached(priority: .userInitiated) {
+                    var messages = res.messages ?? []
+                    if !tgt.isRemote && tgt.agent == .codex && !fork {
+                        ReplyUsage.attachLocalHistory(to: &messages, threadID: thread.id)
+                    }
+                    return (messages, ConversationOutlineBuilder.turns(from: messages))
+                }.value
                 guard !Task.isCancelled, chat.activeRunKey == runKey else { return }
                 let resolved = res.thread ?? thread
                 if !resolved.cwd.isEmpty {
@@ -1636,12 +1707,14 @@ final class AppModel {
                 chat.threadId = resolved.id
                 chat.title = resolved.title
                 chat.model = resolved.model
-                chat.cwd = resolved.cwd
-                chat.messages = res.messages ?? []
-                chat.hasLoadedHistory = true
+                if chat.cwd != resolved.cwd {
+                    guard !chat.hasUnsaved else { throw CoreError("请先保存检查器中的编辑，再切换项目。") }
+                    chat.cwd = resolved.cwd
+                }
+                chat.applyHistory(history, outline: outline)
                 chat.messageLimit = 100
             } catch is CancellationError {
-                if ws.currentChatId != chat.id && !chat.hasLoadedHistory && chat.messages.isEmpty && chat.draft.isEmpty && !chat.hasUnsaved {
+                if (chat.activeRunKey == nil || chat.activeRunKey == runKey) && ws.currentChatId != chat.id && !chat.hasLoadedHistory && chat.messages.isEmpty && chat.draft.isEmpty && !chat.hasUnsaved {
                     ws.chats.removeValue(forKey: chat.id)
                 }
             } catch {
@@ -1650,7 +1723,9 @@ final class AppModel {
                 }
             }
         }
-        if !fork {
+        if fork {
+            sends[runKey] = task
+        } else {
             activeReadTasks[tgt] = (chatId: chat.id, runKey: runKey, task: task)
         }
     }
@@ -1659,6 +1734,7 @@ final class AppModel {
         let ws = currentWorkspace
         let chat = ws.currentChat
         let text = chat.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard chat.loadingAttachments == 0 else { statusBanner = "正在读取附件，请稍后发送"; return }
         let attachments = chat.pendingAttachments
         guard (!text.isEmpty || !attachments.isEmpty), !chat.isBusy, !chat.cwd.isEmpty, !ws.showArchived else { return }
 
@@ -1681,7 +1757,7 @@ final class AppModel {
         sends[runKey] = Task {
             defer { sends.removeValue(forKey: runKey) }
             do {
-                _ = try await runAgentRequest(
+                let response = try await runAgentRequest(
                     AgentRequest(
                         key: runKey,
                         target: tgt,
@@ -1697,6 +1773,13 @@ final class AppModel {
                         agyDataDir: dataDir
                     )
                 )
+                if let usage = response.usage, chat.activeRunKey == runKey,
+                   let index = chat.messages.lastIndex(where: { $0.role == .assistant || $0.role == .user }),
+                   chat.messages[index].role == .assistant {
+                    chat.messages[index].usage = usage
+                }
+            } catch where Task.isCancelled || error is CancellationError {
+                // A stopped turn is already in the transcript.
             } catch {
                 chat.error = error.localizedDescription
                 if chat.draft.isEmpty {
@@ -1803,7 +1886,9 @@ final class AppModel {
                     snap.threads.removeAll { $0.id == thread.id }
                 }
                 if ws.currentChat.threadId == thread.id {
-                    startNewChat(in: ws.currentChat.cwd)
+                    let replacement = ChatState(cwd: ws.currentChat.cwd)
+                    ws.chats[replacement.id] = replacement
+                    ws.currentChatId = replacement.id
                 }
             } catch {
                 globalError = "删除会话失败：\(error.localizedDescription)"
@@ -1935,7 +2020,9 @@ final class AppModel {
                     snap.threads.removeAll { deletedSet.contains($0.id) }
                 }
                 if let activeId = ws.currentChat.threadId, deletedSet.contains(activeId) {
-                    startNewChat(in: ws.currentChat.cwd)
+                    let replacement = ChatState(cwd: ws.currentChat.cwd)
+                    ws.chats[replacement.id] = replacement
+                    ws.currentChatId = replacement.id
                 }
             }
 
@@ -1993,6 +2080,20 @@ final class AppModel {
         return res.entries ?? []
     }
 
+    func scheduledAgyReply(id: String, cwd: String) async throws -> String {
+        guard UUID(uuidString: id) != nil else { throw CoreError("无效的会话 ID") }
+        let result = try await runPooledAgentRequest(AgentRequest(
+            target: AgentTarget(agent: .agy), action: .read(id: id, cwd: cwd), agyDataDir: .cli
+        ))
+        // Each scheduled invocation creates a new conversation. Exclude later manual turns.
+        let messages = result.messages ?? []
+        let firstTurn = messages.drop(while: { $0.role != .assistant }).prefix(while: { $0.role != .user })
+        guard let answer = firstTurn.last(where: { $0.role == .assistant && !$0.text.isEmpty }) else {
+            throw CoreError("未找到执行回复，请打开原会话查看。")
+        }
+        return answer.text
+    }
+
     private func runPooledAgentRequest(_ req: AgentRequest) async throws -> AgentResult {
         let socket: String?
         let knownHosts: [String]
@@ -2039,17 +2140,18 @@ final class AppModel {
 
         try Task.checkCancellation()
         let workDir = AppPreferences.agentWorkingDirectory(for: req.target.agent)
+        let events = AsyncStream.makeStream(of: ChatEvent.self)
+        let consumer = Task { @MainActor [weak self] in
+            for await event in events.stream { self?.handleChatEvent(event) }
+        }
+        defer { events.continuation.finish() }
         let session = try AgentSession(
             request: req,
             workingDirectory: workDir,
             knownHosts: knownHosts,
             socket: socket,
             remoteBinaryPath: remoteBin,
-            emit: { [weak self] event in
-                Task { @MainActor [weak self] in
-                    self?.handleChatEvent(event)
-                }
-            },
+            emit: { event in events.continuation.yield(event) },
             confirm: { [weak self] detail in
                 await MainActor.run {
                     self?.confirmAgentPermission(request: req, detail: detail) ?? false
@@ -2063,7 +2165,16 @@ final class AppModel {
             activeSessions.removeValue(forKey: req.key)
             sessionHosts.removeValue(forKey: req.key)
         }
-        return try await session.run()
+        do {
+            let response = try await session.run()
+            events.continuation.finish()
+            await consumer.value
+            return response
+        } catch {
+            events.continuation.finish()
+            await consumer.value
+            throw error
+        }
     }
 
     private func handleChatEvent(_ event: ChatEvent) {
@@ -2075,7 +2186,7 @@ final class AppModel {
                 case .session:
                     chat.threadId = event.text
                 case .tool:
-                    chat.messages.append(ChatMessage(role: .tool, text: event.text))
+                    chat.messages.recordTool(event.activity ?? ToolActivity(title: event.text))
                     chat.status = "正在执行"
                 case .file:
                     chat.messages.append(ChatMessage(role: .file, text: event.text))
@@ -2159,6 +2270,8 @@ final class AppModel {
             alert.addButton(withTitle: "丢弃修改")
             guard alert.runModal() == .alertSecondButtonReturn else { return }
         }
+        chat.panes[file]?.editorHandle.serialize = nil
+        chat.panes[file]?.editorHandle.requestSelection = nil
         chat.openTabs.removeAll { $0 == file }
         chat.dirtyTabs.remove(file)
         if chat.activeTab == file {
@@ -2240,7 +2353,8 @@ final class AppModel {
 
     func confirmDiscardBeforeQuit() -> Bool {
         var dirty = dirtyFileSummaries
-        if let unsavedNotePath { dirty.append(unsavedNotePath) }
+        dirty.append(contentsOf: recoveredNoteDrafts.keys)
+        if let unsavedNotePath, recoveredNoteDrafts[unsavedNotePath] == nil { dirty.append(unsavedNotePath) }
         guard !dirty.isEmpty else { return true }
         let alert = NSAlert()
         alert.alertStyle = .warning

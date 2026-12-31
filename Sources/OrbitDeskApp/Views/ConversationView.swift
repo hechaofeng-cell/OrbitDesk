@@ -51,10 +51,12 @@ struct ConversationView: View {
 
                                     TranscriptListView(
                                         messages: visibleMessages,
+                                        project: model.target.isRemote ? nil : chat.cwd,
+                                        live: chat.isBusy,
                                         onOpenFile: { path in model.openFileInInspector(path) },
                                         onForkTurn: canFork ? { turnId in
                                             guard let tid = chat.threadId else { return }
-                                            let summary = ThreadSummary(id: tid, title: chat.title, cwd: chat.cwd, updatedMs: 0, model: chat.model)
+                                            let summary = ThreadSummary(id: tid, title: chat.title, cwd: chat.cwd, updatedMs: 0, model: chat.model, sourceDataDir: chat.sourceDataDir)
                                             model.openThread(summary, fork: true, turn: turnId)
                                         } : nil,
                                         onReusePrompt: { text in
@@ -353,10 +355,12 @@ private struct AgentWelcomeCanvas: View {
                 ForEach(quickProjects) { group in
                     let isSelected = !chat.cwd.isEmpty && group.cwd == chat.cwd
                     Button {
+                        guard !chat.hasUnsaved else {
+                            model.globalError = "请先保存检查器中的编辑，再切换项目。"
+                            return
+                        }
                         model.grantRoot(host: model.target.host, cwd: group.cwd)
                         chat.cwd = group.cwd
-                        chat.openTabs = []
-                        chat.activeTab = nil
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: group.isPinned ? "pin.fill" : "folder")

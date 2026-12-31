@@ -35,16 +35,19 @@ public final class ProcessAgentTransport: AgentTransport, @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             guard buffer.count + chunk.count <= 64 * 1024 * 1024 else { return nil }
-            buffer.append(chunk)
+            // History responses may span thousands of pipe reads. Scan each byte once.
+            var start = chunk.startIndex
             var lines: [String] = []
-            while let nl = buffer.firstIndex(of: 0x0A) {
-                let data = buffer.subdata(in: 0..<nl)
-                buffer.removeSubrange(0...nl)
-                if let str = String(data: data, encoding: .utf8) {
-                    let trimmed = str.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
-                    if !trimmed.isEmpty { lines.append(trimmed) }
+            while let newline = chunk[start...].firstIndex(of: 0x0A) {
+                buffer.append(contentsOf: chunk[start..<newline])
+                if buffer.last == 0x0D { buffer.removeLast() }
+                if !buffer.isEmpty, let line = String(data: buffer, encoding: .utf8) {
+                    lines.append(line)
                 }
+                buffer.removeAll(keepingCapacity: buffer.count < 65536)
+                start = chunk.index(after: newline)
             }
+            buffer.append(contentsOf: chunk[start...])
             return lines
         }
     }
@@ -77,46 +80,51 @@ public final class ProcessAgentTransport: AgentTransport, @unchecked Sendable {
         self.stdinPipe = inPipe
         lock.unlock()
 
-        let accumulator = LineAccumulator()
-
-        outPipe.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            guard let lines = accumulator.appendAndExtract(chunk) else {
-                handle.readabilityHandler = nil
-                onStderrText("单条 RPC 数据超过 64 MB，已停止。")
-                onClose()
-                return
-            }
-            for line in lines {
-                onStdoutLine(line)
-            }
-        }
-
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            if let text = String(data: chunk, encoding: .utf8), !text.isEmpty {
-                onStderrText(text)
-            }
-        }
-
-        proc.terminationHandler = { _ in
-            outPipe.fileHandleForReading.readabilityHandler = nil
-            errPipe.fileHandleForReading.readabilityHandler = nil
-            onClose()
-        }
-
+        try inPipe.fileHandleForWriting.protectPipeWrites()
         try lock.withLock {
             guard !closed else { throw CancellationError() }
             try proc.run()
         }
+
+        // FileHandle.read(upToCount:) may wait for a full buffer on Darwin.
+        // A single POSIX read returns as soon as the interactive peer writes.
+        @Sendable func drain(_ pipe: Pipe, consume: (Data) -> Bool) {
+            var buffer = [UInt8](repeating: 0, count: 32768)
+            let descriptor = pipe.fileHandleForReading.fileDescriptor
+            while true {
+                let count = Darwin.read(descriptor, &buffer, buffer.count)
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0, consume(Data(buffer.prefix(count))) else { return }
+            }
+        }
+
+        // Wait for EOF on both pipes before reporting closure. Exit can precede the final read.
+        let readers = DispatchGroup()
+        readers.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { readers.leave() }
+            let accumulator = LineAccumulator()
+            drain(outPipe) { chunk in
+                guard let lines = accumulator.appendAndExtract(chunk) else {
+                    onStderrText("单条 RPC 数据超过 64 MB，已停止。")
+                    if proc.isRunning { proc.terminate() }
+                    try? outPipe.fileHandleForReading.close()
+                    return false
+                }
+                lines.forEach(onStdoutLine)
+                return true
+            }
+            accumulator.appendAndExtract(Data([10]))?.forEach(onStdoutLine)
+        }
+        readers.enter()
+        DispatchQueue.global(qos: .utility).async {
+            defer { readers.leave() }
+            drain(errPipe) { chunk in
+                onStderrText(String(decoding: chunk, as: UTF8.self))
+                return true
+            }
+        }
+        readers.notify(queue: .global(qos: .utility)) { onClose() }
     }
 
     public func writeLine(_ line: String) {
@@ -236,8 +244,10 @@ public enum AgentProtocolParser {
                     }
                 } else if type == "agentMessage" || type == "plan", let text = item["text"] as? String {
                     messages.append(ChatMessage(role: .assistant, text: text, turn: turnId))
-                } else if let text = toolTitle(from: item), !text.isEmpty {
-                    messages.append(ChatMessage(role: .tool, text: String(text.prefix(500))))
+                } else if let activity = ToolActivity.codex(item) {
+                    var message = ChatMessage(role: .tool, text: activity.title)
+                    message.activity = activity
+                    messages.append(message)
                 }
             }
         }
@@ -327,6 +337,7 @@ public final class AgentSession: @unchecked Sendable {
     private var turnContinuation: CheckedContinuation<Void, Error>?
     private var sessionId = ""
     private var turnId = ""
+    private var meter = TurnMeter()
     private var streamedItemIds = Set<String>()
     private var history: [ChatMessage] = []
     private var prompting = false
@@ -409,7 +420,8 @@ public final class AgentSession: @unchecked Sendable {
 
         defer { close(reason: "已停止") }
 
-        scheduleTimeout(seconds: 90, reason: "连接超时，请检查网络与 CLI 登录状态。")
+        let timeout: Double = if case .readQuota = req.action { 20 } else { 90 }
+        scheduleTimeout(seconds: timeout, reason: "连接超时，请检查网络与 CLI 登录状态。")
         emitEvent(.status, req.target.isRemote ? "正在连接 SSH" : "正在连接 \(req.target.agent.displayName)")
 
         let isCodex = req.target.agent == .codex
@@ -462,6 +474,13 @@ public final class AgentSession: @unchecked Sendable {
             }
             let nextCursor = (page["nextCursor"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             return AgentResult(models: models, threads: threads, cursor: nextCursor)
+
+        case .readQuota:
+            guard isCodex else { throw CoreError("仅支持 Codex 额度查询。") }
+            let data = try await sendRequest(method: "account/rateLimits/read", params: [:])
+            var result = AgentResult()
+            result.quota = try QuotaGroup.codex(data)
+            return result
 
         case .listModels:
             guard isCodex else { return AgentResult(models: []) }
@@ -630,12 +649,16 @@ public final class AgentSession: @unchecked Sendable {
             setPrompting(true)
             emitEvent(.status, "正在思考")
 
+            var result = AgentResult()
             if !isCodex {
                 let promptBlocks = PromptAttachmentFormatter.acpPromptBlocks(userMessage: message, attachments: attachments)
                 let response = try await sendRequest(method: "session/prompt", params: [
                     "sessionId": resolvedSession,
                     "prompt": promptBlocks
                 ])
+                if let fields = response["usage"] as? [String: Any] {
+                    queue.sync { meter.record(["last": fields]) }
+                }
                 if (response["stopReason"] as? String) == "cancelled" {
                     throw CoreError("对话已中断")
                 }
@@ -671,7 +694,8 @@ public final class AgentSession: @unchecked Sendable {
                     }
                 }
             }
-            return AgentResult()
+            result.usage = queue.sync { meter.finish() }
+            return result
         }
     }
 
@@ -728,7 +752,7 @@ public final class AgentSession: @unchecked Sendable {
                 proc.environment = env
                 let outPipe = Pipe()
                 proc.standardOutput = outPipe
-                proc.standardError = Pipe()
+                proc.standardError = FileHandle.nullDevice
 
                 let timer = DispatchWorkItem { if proc.isRunning { proc.terminate() } }
                 DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: timer)
@@ -756,11 +780,17 @@ public final class AgentSession: @unchecked Sendable {
     }
 
     private func setPrompting(_ value: Bool) {
-        queue.sync { self.prompting = value }
+        queue.sync { self.prompting = value; if value { meter.begin() } }
     }
 
     private func snapshotHistory() -> [ChatMessage] {
         queue.sync { self.history }
+    }
+
+    private func emitTool(_ activity: ToolActivity) {
+        var event = ChatEvent(key: req.key, kind: .tool, text: activity.title)
+        event.activity = activity
+        emit(event)
     }
 
     private func emitEvent(_ kind: ChatEventKind, _ text: String) {
@@ -934,12 +964,16 @@ public final class AgentSession: @unchecked Sendable {
                   let update = params["update"] as? [String: Any],
                   let kind = update["sessionUpdate"] as? String else { return }
 
-            if kind == "tool_call", let title = update["title"] as? String, !title.isEmpty {
+            if kind == "tool_call" || kind == "tool_call_update" {
+                let activity = ToolActivity.acp(update)
                 if prompting {
-                    emitEvent(.tool, title)
-                } else {
-                    history.append(ChatMessage(role: .tool, text: title))
-                }
+                    if let key = activity.key {
+                        if kind == "tool_call" { meter.tool(key, started: true) }
+                        if [.completed, .failed, .cancelled].contains(activity.state) { meter.tool(key, started: false) }
+                    }
+                    emitTool(activity)
+                } else { history.recordTool(activity) }
+                return
             }
             guard let content = update["content"] as? [String: Any],
                   (content["type"] as? String) == "text",
@@ -964,6 +998,10 @@ public final class AgentSession: @unchecked Sendable {
         // Codex notifications
         guard (params["threadId"] as? String) == sessionId, turnContinuation != nil else { return }
         switch method {
+        case "thread/tokenUsage/updated":
+            guard let fields = params["tokenUsage"] as? [String: Any],
+                  turnId.isEmpty || params["turnId"] as? String == turnId else { return }
+            meter.record(fields)
         case "item/agentMessage/delta":
             if let delta = params["delta"] as? String, !delta.isEmpty {
                 if let itemId = params["itemId"] as? String {
@@ -974,6 +1012,7 @@ public final class AgentSession: @unchecked Sendable {
         case "item/completed":
             guard let item = params["item"] as? [String: Any],
                   let type = item["type"] as? String else { return }
+            if let key = item["id"] as? String { meter.tool(key, started: false) }
             if type == "agentMessage" {
                 let itemId = (item["id"] as? String) ?? ""
                 if !streamedItemIds.contains(itemId), let text = item["text"] as? String {
@@ -985,11 +1024,14 @@ public final class AgentSession: @unchecked Sendable {
                         emitEvent(.file, path)
                     }
                 }
+            } else if let activity = ToolActivity.codex(item) {
+                emitTool(activity)
             }
         case "item/started":
             if let item = params["item"] as? [String: Any],
-               let title = AgentProtocolParser.toolTitle(from: item) {
-                emitEvent(.tool, title)
+               let activity = ToolActivity.codex(item, started: true) {
+                if let key = activity.key { meter.tool(key, started: true) }
+                emitTool(activity)
             }
         case "turn/completed":
             let turn = params["turn"] as? [String: Any]

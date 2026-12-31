@@ -282,6 +282,11 @@ private struct FileTreeRow: View {
             Button("引用路径到输入框") {
                 let chat = model.currentWorkspace.currentChat
                 let snippet = "`\(node.relativePath)` "
+                if model.activeMode == .collab, let id = model.selectedCollabRoomId {
+                    let draft = model.collabDrafts[id] ?? ""
+                    model.collabDrafts[id] = draft + (draft.last?.isWhitespace == false ? " " : "") + snippet
+                    return
+                }
                 chat.draft += (chat.draft.isEmpty || chat.draft.hasSuffix(" ") || chat.draft.hasSuffix("\n")) ? snippet : " " + snippet
             }
             Button("拷贝相对路径") { model.copyText(node.relativePath) }

@@ -59,7 +59,7 @@ extension AppModel {
 
     func collabInspectorChat(for room: CollabRoom) -> ChatState {
         if let existing = collabInspectorStates[room.id] {
-            if existing.cwd != room.cwd {
+            if existing.cwd != room.cwd && !existing.hasUnsaved {
                 existing.cwd = room.cwd
             }
             return existing
@@ -123,6 +123,10 @@ extension AppModel {
     }
 
     func deleteCollabRoom(_ id: UUID) {
+        guard collabInspectorStates[id]?.hasUnsaved != true else {
+            globalError = "请先保存或关闭协作室中的文档。"
+            return
+        }
         stopCollabRoom(id)
         collabRooms.removeAll { $0.id == id }
         collabInspectorStates.removeValue(forKey: id)
@@ -157,6 +161,10 @@ extension AppModel {
 
     func chooseCollabProject(for roomId: UUID) {
         guard let idx = collabRooms.firstIndex(where: { $0.id == roomId }) else { return }
+        guard collabInspectorStates[roomId]?.hasUnsaved != true else {
+            globalError = "请先保存检查器中的编辑，再切换项目。"
+            return
+        }
         let panel = NSOpenPanel()
         panel.title = "为协作室选取本机项目目录"
         panel.canChooseDirectories = true
@@ -190,6 +198,10 @@ extension AppModel {
 
     func setCollabHost(_ host: String, cwd: String, for roomId: UUID) {
         guard let idx = collabRooms.firstIndex(where: { $0.id == roomId }) else { return }
+        guard collabInspectorStates[roomId]?.hasUnsaved != true else {
+            globalError = "请先保存检查器中的编辑，再切换项目。"
+            return
+        }
         let hostChanged = collabRooms[idx].host != host
         let cwdChanged = collabRooms[idx].cwd != cwd
         collabRooms[idx].host = host
@@ -271,6 +283,7 @@ extension AppModel {
         guard let roomIdx = collabRooms.firstIndex(where: { $0.id == roomId }) else { return }
         guard !isCollabRoomBusy(roomId) else { return }
 
+        guard overrideText != nil || (collabAttachmentLoads[roomId] ?? 0) == 0 else { statusBanner = "正在读取附件，请稍后发送"; return }
         let rawText = (overrideText ?? collabDrafts[roomId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = overrideText == nil ? (collabPendingAttachments[roomId] ?? []) : []
         guard !rawText.isEmpty || !attachments.isEmpty else { return }
@@ -452,8 +465,6 @@ extension AppModel {
                 if let rIdx = collabRooms.firstIndex(where: { $0.id == roomId }),
                    let mIdx = collabRooms[rIdx].messages.firstIndex(where: { $0.id == replyMsgId }) {
                     collabRooms[rIdx].messages[mIdx].status = ""
-                    let completedCount = collabRooms[rIdx].messages.filter { !$0.isStreaming && !$0.text.isEmpty }.count
-                    collabRooms[rIdx].lastSeenMessageIndex[profile.id] = completedCount
                     collabRooms[rIdx].updatedAt = Date()
                 }
                 persistCollabRooms()
@@ -516,20 +527,31 @@ extension AppModel {
                     remoteBinaryPath: remoteBin,
                     workingDirectory: workDir
                 )
-                return try await AgentProviderRegistry.shared.runTurn(
-                    turnReq,
-                    onEvent: { [weak self] event in
-                        Task { @MainActor [weak self] in
-                            guard self?.roomRuns[roomId] == run else { return }
-                            self?.applyCollabStreamEvent(event, roomId: roomId, messageId: replyMsgId, profileId: profile.id, agyDataDir: dataDir)
-                        }
-                    },
-                    onConfirm: { [weak self] detail in
-                        await MainActor.run {
-                            self?.confirmCollabPermission(agentName: profile.name, host: roomSnapshot.host, cwd: roomSnapshot.cwd, detail: detail) ?? false
-                        }
+                let events = AsyncStream.makeStream(of: ProviderStreamEvent.self)
+                let consumer = Task { @MainActor [weak self] in
+                    for await event in events.stream {
+                        guard self?.roomRuns[roomId] == run else { return }
+                        self?.applyCollabStreamEvent(event, roomId: roomId, messageId: replyMsgId, profileId: profile.id, agyDataDir: dataDir)
                     }
-                )
+                }
+                do {
+                    let response = try await AgentProviderRegistry.shared.runTurn(
+                        turnReq,
+                        onEvent: { event in events.continuation.yield(event) },
+                        onConfirm: { [weak self] detail in
+                            await MainActor.run {
+                                self?.confirmCollabPermission(agentName: profile.name, host: roomSnapshot.host, cwd: roomSnapshot.cwd, detail: detail) ?? false
+                            }
+                        }
+                    )
+                    events.continuation.finish()
+                    await consumer.value
+                    return response
+                } catch {
+                    events.continuation.finish()
+                    await consumer.value
+                    throw error
+                }
             }
 
             var finalDataDir = resolvedDataDir
@@ -555,6 +577,9 @@ extension AppModel {
                     collabRooms[rIdx].agentSessionDataDirs.removeValue(forKey: profile.id)
                     if let mIdx = collabRooms[rIdx].messages.firstIndex(where: { $0.id == replyMsgId }) {
                         collabRooms[rIdx].messages[mIdx].text = ""
+                        collabRooms[rIdx].messages[mIdx].tools = []
+                        collabRooms[rIdx].messages[mIdx].toolOffsets = []
+                        collabRooms[rIdx].messages[mIdx].activities = []
                         collabRooms[rIdx].messages[mIdx].status = "正在重建会话"
                     }
                 }
@@ -572,6 +597,15 @@ extension AppModel {
             }
 
             guard roomRuns[roomId] == run else { return }
+            if let index = collabRooms.firstIndex(where: { $0.id == roomId }) {
+                // Only advance past the stable prefix visible when the prompt was built.
+                collabRooms[index].lastSeenMessageIndex[profile.id] = roomSnapshot.messages.prefix { !$0.isStreaming }.count
+            }
+            if let usage = result.usage,
+               let rIdx = collabRooms.firstIndex(where: { $0.id == roomId }),
+               let mIdx = collabRooms[rIdx].messages.firstIndex(where: { $0.id == replyMsgId }) {
+                collabRooms[rIdx].messages[mIdx].usage = usage
+            }
             if let sid = result.sessionId, !sid.isEmpty,
                let rIdx = collabRooms.firstIndex(where: { $0.id == roomId }) {
                 collabRooms[rIdx].agentSessionIds[profile.id] = sid
@@ -607,8 +641,11 @@ extension AppModel {
         case .chunk(let delta):
             collabRooms[rIdx].messages[mIdx].text += delta
             collabRooms[rIdx].messages[mIdx].status = "正在回复"
+        case .activity(let value):
+            collabRooms[rIdx].messages[mIdx].recordTool(value)
+            collabRooms[rIdx].messages[mIdx].status = "正在执行"
         case .tool(let title):
-            collabRooms[rIdx].messages[mIdx].tools.append(title)
+            collabRooms[rIdx].messages[mIdx].recordTool(ToolActivity(title: title))
             collabRooms[rIdx].messages[mIdx].status = "正在执行"
         case .file(let path):
             if !collabRooms[rIdx].messages[mIdx].files.contains(path) {

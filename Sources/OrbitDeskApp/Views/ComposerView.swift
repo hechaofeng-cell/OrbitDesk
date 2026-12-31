@@ -61,6 +61,7 @@ struct ComposerView: View {
                         model.attachImageToCurrentChat(image)
                     }
                 )
+                .id(chat.id)
                 .frame(height: min(max(editorHeight, 52), 200))
 
                 HStack(spacing: 8) {
@@ -521,7 +522,7 @@ struct MacGrowingTextView: NSViewRepresentable {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? ComposerNSTextView else { return }
         if textView.string != text {
-            textView.string = text
+            textView.replaceDraft(text)
         }
         textView.isEditable = !isDisabled
         textView.placeholderString = placeholder
@@ -548,7 +549,7 @@ struct MacGrowingTextView: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let tv = textView else { return }
             let clipped = tv.string.count > 32_000 ? String(tv.string.prefix(32_000)) : tv.string
-            if clipped != tv.string { tv.string = clipped }
+            if clipped != tv.string { tv.replaceDraft(clipped) }
             parent.text = clipped
             recalculateHeight(tv)
         }
@@ -572,6 +573,14 @@ struct MacGrowingTextView: NSViewRepresentable {
     }
 
     final class ComposerNSTextView: NSTextView {
+        private let editHistory = UndoManager()
+        override var undoManager: UndoManager? { editHistory }
+
+        func replaceDraft(_ value: String) {
+            breakUndoCoalescing()
+            string = value
+            editHistory.removeAllActions()
+        }
         weak var coordinator: Coordinator?
         var placeholderString: String = "" {
             didSet { needsDisplay = true }

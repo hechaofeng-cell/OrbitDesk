@@ -131,7 +131,7 @@ public struct BuiltInAgentAdapter: AgentProviderAdapter {
                     collector.append(event.text)
                     onEvent(.chunk(event.text))
                 case .tool:
-                    onEvent(.tool(event.text))
+                    onEvent(event.activity.map(ProviderStreamEvent.activity) ?? .tool(event.text))
                 case .file:
                     onEvent(.file(event.text))
                 }
@@ -140,10 +140,10 @@ public struct BuiltInAgentAdapter: AgentProviderAdapter {
         )
 
         return try await withTaskCancellationHandler {
-            _ = try await session.run()
+            let response = try await session.run()
             let (sid, fullText) = collector.snapshot()
             let resolvedSid = (sid?.isEmpty == false) ? sid : request.existingSessionId
-            return ProviderTurnResult(sessionId: resolvedSid, fullText: fullText)
+            return ProviderTurnResult(sessionId: resolvedSid, fullText: fullText, usage: response.usage)
         } onCancel: {
             session.close(reason: "已取消")
         }
@@ -223,6 +223,7 @@ public struct OpenAICompatibleAdapter: AgentProviderAdapter {
         let body: [String: Any] = [
             "model": model,
             "stream": true,
+            "stream_options": ["include_usage": true],
             "messages": messages
         ]
         urlReq.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -230,6 +231,14 @@ public struct OpenAICompatibleAdapter: AgentProviderAdapter {
         onEvent(.status("正在请求 \(model)"))
         let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
+        let start = ProcessInfo.processInfo.systemUptime
+        var usage: ReplyUsage?
+        func readUsage(_ payload: String) -> ReplyUsage? {
+            guard payload.contains("\"usage\""),
+                  let obj = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
+                  let fields = obj["usage"] as? [String: Any] else { return nil }
+            return ReplyUsage(fields)
+        }
         let (bytes, response) = try await session.bytes(for: urlReq)
         guard let http = response as? HTTPURLResponse else {
             throw CoreError("API 响应异常。")
@@ -258,6 +267,7 @@ public struct OpenAICompatibleAdapter: AgentProviderAdapter {
             if trimmed.hasPrefix("data:") {
                 let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
                 if payload == "[DONE]" { break }
+                if let value = readUsage(payload) { usage = value }
                 if let delta = Self.extractDeltaText(fromJSONLine: payload), !delta.isEmpty {
                     fullText += delta
                     onEvent(.chunk(delta))
@@ -270,13 +280,15 @@ public struct OpenAICompatibleAdapter: AgentProviderAdapter {
         // Fallback if server ignored `stream: true` and returned a single JSON payload
         if fullText.isEmpty && !nonSSELines.isEmpty {
             let joined = nonSSELines.joined(separator: "\n")
+            usage = readUsage(joined)
             if let fallback = Self.extractNonStreamText(fromJSON: joined), !fallback.isEmpty {
                 fullText = fallback
                 onEvent(.chunk(fallback))
             }
         }
 
-        return ProviderTurnResult(sessionId: nil, fullText: fullText)
+        usage?.setTime(ProcessInfo.processInfo.systemUptime - start)
+        return ProviderTurnResult(sessionId: nil, fullText: fullText, usage: usage)
     }
 
     public static func extractDeltaText(fromJSONLine jsonString: String) -> String? {
@@ -401,7 +413,7 @@ public struct GenericACPAdapter: AgentProviderAdapter {
                 case .chunk:
                     collector.append(ev.text)
                     onEvent(.chunk(ev.text))
-                case .tool: onEvent(.tool(ev.text))
+                case .tool: onEvent(ev.activity.map(ProviderStreamEvent.activity) ?? .tool(ev.text))
                 case .file: onEvent(.file(ev.text))
                 }
             },
@@ -409,9 +421,9 @@ public struct GenericACPAdapter: AgentProviderAdapter {
         )
 
         return try await withTaskCancellationHandler {
-            _ = try await session.run()
+            let response = try await session.run()
             let (sid, fullText) = collector.snapshot()
-            return ProviderTurnResult(sessionId: sid ?? request.existingSessionId, fullText: fullText)
+            return ProviderTurnResult(sessionId: sid ?? request.existingSessionId, fullText: fullText, usage: response.usage)
         } onCancel: {
             session.close(reason: "已取消")
         }

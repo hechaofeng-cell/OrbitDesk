@@ -17,6 +17,15 @@ struct WordWebEditorView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> WKWebView {
+        if let webView = handle.wordView {
+            handle.wordView = nil
+            webView.configuration.userContentController.add(context.coordinator, name: "wordBridge")
+            webView.navigationDelegate = context.coordinator
+            context.coordinator.webView = webView
+            context.coordinator.didInjectInitialBytes = true
+            context.coordinator.bindHandle()
+            return webView
+        }
         let contentController = WKUserContentController()
         contentController.add(context.coordinator, name: "wordBridge")
 
@@ -50,6 +59,7 @@ struct WordWebEditorView: NSViewRepresentable {
 
     static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "wordBridge")
+        if coordinator.didInjectInitialBytes { coordinator.parent.handle.wordView = webView }
         coordinator.cancelPending()
     }
 
@@ -66,7 +76,7 @@ struct WordWebEditorView: NSViewRepresentable {
         var parent: WordWebEditorView
         weak var webView: WKWebView?
         private var pendingSerialize: CheckedContinuation<Data, Error>?
-        private var didInjectInitialBytes = false
+        var didInjectInitialBytes = false
 
         init(_ parent: WordWebEditorView) {
             self.parent = parent

@@ -134,6 +134,8 @@ public struct ChatMessage: Identifiable, Hashable, Codable, Sendable {
     public var id: UUID
     public var role: Role
     public var text: String
+    public var usage: ReplyUsage?
+    public var activity: ToolActivity?
     public var turn: String?
     public var attachments: [AttachmentSummary]
 
@@ -146,7 +148,7 @@ public struct ChatMessage: Identifiable, Hashable, Codable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, turn, attachments
+        case id, role, text, turn, attachments, activity, usage
     }
 
     public init(from decoder: Decoder) throws {
@@ -154,6 +156,8 @@ public struct ChatMessage: Identifiable, Hashable, Codable, Sendable {
         self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         self.role = try c.decode(Role.self, forKey: .role)
         self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.usage = try c.decodeIfPresent(ReplyUsage.self, forKey: .usage)
+        self.activity = try c.decodeIfPresent(ToolActivity.self, forKey: .activity)
         self.turn = try c.decodeIfPresent(String.self, forKey: .turn)
         self.attachments = try c.decodeIfPresent([AttachmentSummary].self, forKey: .attachments) ?? []
     }
@@ -168,6 +172,7 @@ public enum ChatEventKind: String, Sendable {
 }
 
 public struct ChatEvent: Sendable {
+    public var activity: ToolActivity?
     public var key: String
     public var kind: ChatEventKind
     public var text: String
@@ -244,6 +249,7 @@ public enum PermissionMode: String, CaseIterable, Codable, Hashable, Sendable, I
 public enum AgentAction: Sendable {
     case list(cursor: String? = nil, archived: Bool = false, includeModels: Bool = false)
     case listModels
+    case readQuota
     case read(id: String, cwd: String)
     case fork(id: String, cwd: String, turn: String? = nil)
     case send(id: String?, cwd: String, message: String, permissionMode: PermissionMode, model: String? = nil, effort: String? = nil, attachments: [PromptAttachment] = [])
@@ -284,6 +290,8 @@ public struct AgentRequest: Sendable {
 }
 
 public struct AgentResult: Sendable {
+    public var usage: ReplyUsage?
+    public var quota: [QuotaGroup] = []
     public var models: [ModelOption]?
     public var threads: [ThreadSummary]?
     public var cursor: String?

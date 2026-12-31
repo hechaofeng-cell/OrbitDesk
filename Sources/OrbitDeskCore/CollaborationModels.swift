@@ -16,7 +16,33 @@ public struct CollabMessage: Identifiable, Codable, Hashable, Sendable {
     public var senderName: String
     public var accentColorHex: String?
     public var text: String
+    public var usage: ReplyUsage?
     public var tools: [String]
+    // Tool output may contain sensitive values. Keep it in memory only.
+    public var activities: [ToolActivity] = []
+    public var toolOffsets: [Int] = []
+    private var savedActivities: [ToolActivity] {
+        activities.map { item in
+            var metadata = item
+            metadata.output = ""
+            return metadata
+        }
+    }
+
+    public mutating func recordTool(_ value: ToolActivity) {
+        if activities.count != tools.count {
+            activities = tools.map { ToolActivity(title: $0) }
+            toolOffsets = Array(repeating: 0, count: tools.count)
+        }
+        if let key = value.key, !key.isEmpty, let i = activities.lastIndex(where: { $0.key == key }) {
+            activities[i] = activities[i].merging(value)
+            tools[i] = activities[i].title
+        } else {
+            toolOffsets.append(text.utf8.count)
+            activities.append(value)
+            tools.append(value.title)
+        }
+    }
     public var files: [String]
     public var attachments: [AttachmentSummary]
     public var mentionedProfileIds: [String]
@@ -55,7 +81,27 @@ public struct CollabMessage: Identifiable, Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, senderType, agentProfileId, senderName, accentColorHex, text, tools, files, attachments, mentionedProfileIds, status, error, createdAt
+        case usage, id, senderType, agentProfileId, senderName, accentColorHex, text, tools, files, attachments, mentionedProfileIds, status, error, createdAt, toolOffsets, activities
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(usage, forKey: .usage)
+        try c.encodeIfPresent(id, forKey: .id)
+        try c.encodeIfPresent(senderType, forKey: .senderType)
+        try c.encodeIfPresent(agentProfileId, forKey: .agentProfileId)
+        try c.encodeIfPresent(senderName, forKey: .senderName)
+        try c.encodeIfPresent(accentColorHex, forKey: .accentColorHex)
+        try c.encodeIfPresent(text, forKey: .text)
+        try c.encodeIfPresent(tools, forKey: .tools)
+        try c.encodeIfPresent(files, forKey: .files)
+        try c.encodeIfPresent(attachments, forKey: .attachments)
+        try c.encodeIfPresent(mentionedProfileIds, forKey: .mentionedProfileIds)
+        try c.encodeIfPresent(status, forKey: .status)
+        try c.encodeIfPresent(error, forKey: .error)
+        try c.encodeIfPresent(createdAt, forKey: .createdAt)
+        try c.encodeIfPresent(toolOffsets, forKey: .toolOffsets)
+        try c.encode(savedActivities, forKey: .activities)
     }
 
     public init(from decoder: Decoder) throws {
@@ -66,7 +112,15 @@ public struct CollabMessage: Identifiable, Codable, Hashable, Sendable {
         self.senderName = try c.decodeIfPresent(String.self, forKey: .senderName) ?? ""
         self.accentColorHex = try c.decodeIfPresent(String.self, forKey: .accentColorHex)
         self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.usage = try c.decodeIfPresent(ReplyUsage.self, forKey: .usage)
         self.tools = try c.decodeIfPresent([String].self, forKey: .tools) ?? []
+        let offsets = try c.decodeIfPresent([Int].self, forKey: .toolOffsets) ?? []
+        let details = try c.decodeIfPresent([ToolActivity].self, forKey: .activities) ?? []
+        if offsets.count == tools.count, details.count == tools.count,
+           offsets == offsets.sorted(), (offsets.first ?? 0) >= 0, (offsets.last ?? 0) <= text.utf8.count {
+            toolOffsets = offsets
+            activities = details
+        }
         self.files = try c.decodeIfPresent([String].self, forKey: .files) ?? []
         self.attachments = try c.decodeIfPresent([AttachmentSummary].self, forKey: .attachments) ?? []
         self.mentionedProfileIds = try c.decodeIfPresent([String].self, forKey: .mentionedProfileIds) ?? []
@@ -302,14 +356,12 @@ public enum CollabPromptBuilder {
             headerLines.append("同窗口协作伙伴：\(peerNames)")
         }
 
-        let completedMessages = room.messages.filter { !$0.isStreaming && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        let slice: ArraySlice<CollabMessage>
-        if hasExistingSession && lastSeenIndex > 0 && lastSeenIndex <= completedMessages.count {
-            slice = completedMessages[lastSeenIndex...]
-        } else {
-            let start = max(0, completedMessages.count - 12)
-            slice = completedMessages[start...]
+        let cursor = hasExistingSession && lastSeenIndex > 0 && lastSeenIndex <= room.messages.count ? lastSeenIndex : 0
+        let completed = room.messages.dropFirst(cursor).filter {
+            !$0.isStreaming && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                (cursor == 0 || $0.agentProfileId != target.id)
         }
+        let slice = completed.suffix(cursor == 0 ? 12 : completed.count)
 
         // Format shared messages with speaker labels, bounded to maxContextChars
         var transcriptBlocks: [String] = []

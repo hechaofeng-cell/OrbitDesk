@@ -1,9 +1,11 @@
 import AppKit
 import OrbitDeskCore
 import SwiftUI
+import WebKit
 
 @MainActor
 final class DocumentEditorHandle {
+    var wordView: WKWebView?
     var serialize: (() async throws -> Data)?
     var requestSelection: (() -> Void)?
 }
@@ -107,26 +109,31 @@ struct InspectorView: View {
                 ZStack {
                     ForEach(chat.openTabs, id: \.self) { tab in
                         let isTabVisible = chat.inspectorOpen && chat.activeTab == tab
-                        DocumentPaneView(
-                            host: host,
-                            cwd: chat.cwd,
-                            file: tab,
-                            isVisible: isTabVisible,
-                            onOpenFile: { next in model.openFileInInspector(next) },
-                            onDirtyChanged: { dirty in
-                                if dirty {
-                                    chat.dirtyTabs.insert(tab)
-                                } else {
-                                    chat.dirtyTabs.remove(tab)
-                                }
-                            },
-                            onAskAI: { selected in
-                                chat.inspectorExpanded = false
-                                model.quoteSelectionToComposer(selected, file: tab)
-                            }
-                        )
-                        .opacity(isTabVisible ? 1 : 0)
-                        .allowsHitTesting(isTabVisible)
+                        if let pane = chat.panes[tab] {
+                            DocumentPaneView(
+                                host: host,
+                                cwd: chat.cwd,
+                                file: tab,
+                                isVisible: isTabVisible,
+                                onOpenFile: { next in model.openFileInInspector(next) },
+                                onDirtyChanged: { dirty in
+                                    guard chat.panes[tab] === pane else { return }
+                                    if dirty {
+                                        chat.dirtyTabs.insert(tab)
+                                    } else {
+                                        chat.dirtyTabs.remove(tab)
+                                    }
+                                },
+                                onAskAI: { selected in
+                                    chat.inspectorExpanded = false
+                                    model.quoteSelectionToComposer(selected, file: tab)
+                                },
+                                state: pane
+                            )
+                            .id(ObjectIdentifier(pane))
+                            .opacity(isTabVisible ? 1 : 0)
+                            .allowsHitTesting(isTabVisible)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -193,6 +200,26 @@ private struct InspectorTabPill: View {
     }
 }
 
+@MainActor @Observable
+final class DocumentPaneState {
+    var result: FileResult?
+    var pendingDisk: FileResult?
+    var history: [FileResult] = []
+    var isDirty = false
+    var isSaving = false
+    var isEditingMarkdown = false
+    var showDiff = false
+    var parts: [String] = [""]
+    var currentPage: Int = 0
+    var errorMessage = ""
+    var noticeMessage = ""
+    var lastSyncText = ""
+    var reloadToken = 0
+    var editorHandle = DocumentEditorHandle()
+
+    var pdfEdits: [PdfEdit] = []
+}
+
 struct DocumentPaneView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
@@ -205,20 +232,7 @@ struct DocumentPaneView: View {
     let onDirtyChanged: (Bool) -> Void
     let onAskAI: (String) -> Void
 
-    @State private var result: FileResult?
-    @State private var pendingDisk: FileResult?
-    @State private var history: [FileResult] = []
-    @State private var isDirty = false
-    @State private var isSaving = false
-    @State private var isEditingMarkdown = false
-    @State private var showDiff = false
-    @State private var parts: [String] = [""]
-    @State private var currentPage: Int = 0
-    @State private var errorMessage = ""
-    @State private var noticeMessage = ""
-    @State private var lastSyncText = ""
-    @State private var reloadToken = 0
-    @State private var editorHandle = DocumentEditorHandle()
+    @Bindable var state: DocumentPaneState
 
     private var relativePath: String {
         file.hasPrefix(cwd + "/") ? String(file.dropFirst(cwd.count + 1)) : file
@@ -245,9 +259,9 @@ struct DocumentPaneView: View {
         FileRequest(host: host, cwd: cwd, file: file)
     }
 
-    private var isMarkdown: Bool { result?.kind == .markdown }
-    private var isOffice: Bool { result?.kind == .docx || result?.kind == .pdf }
-    private var isEditable: Bool { result?.kind.isEditable == true }
+    private var isMarkdown: Bool { state.result?.kind == .markdown }
+    private var isOffice: Bool { state.result?.kind == .docx || state.result?.kind == .pdf }
+    private var isEditable: Bool { state.result?.kind.isEditable == true }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -267,24 +281,24 @@ struct DocumentPaneView: View {
                 .disabled(file == ".")
                 .help("返回上一级")
 
-                Text(isDirty ? "未保存更改" : (lastSyncText.isEmpty ? "读取中…" : "已同步 · \(lastSyncText)"))
+                Text(state.isDirty ? "未保存更改" : (state.lastSyncText.isEmpty ? "读取中…" : "已同步 · \(state.lastSyncText)"))
                     .font(.system(size: 11.5))
-                    .foregroundStyle(isDirty ? MacTheme.editAmber : MacTheme.textTertiary)
+                    .foregroundStyle(state.isDirty ? MacTheme.editAmber : MacTheme.textTertiary)
                     .lineLimit(1)
 
                 Spacer(minLength: 6)
 
                 if isMarkdown {
-                    Button(isEditingMarkdown ? "预览" : "编辑") {
-                        isEditingMarkdown.toggle()
+                    Button(state.isEditingMarkdown ? "预览" : "编辑") {
+                        state.isEditingMarkdown.toggle()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                     .pointingHandCursor()
 
-                    if isDirty || !history.isEmpty {
+                    if state.isDirty || !state.history.isEmpty {
                         Button("对比") {
-                            showDiff.toggle()
+                            state.showDiff.toggle()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
@@ -292,7 +306,7 @@ struct DocumentPaneView: View {
                     }
                 }
 
-                if isMarkdown || isOffice || result?.kind == .text {
+                if isMarkdown || isOffice || state.result?.kind == .text {
                     Button {
                         askFromCurrentSelection()
                     } label: {
@@ -309,17 +323,17 @@ struct DocumentPaneView: View {
                     Button {
                         Task { await saveCurrent(restore: nil) }
                     } label: {
-                        Text(isSaving ? "保存中…" : "保存")
+                        Text(state.isSaving ? "保存中…" : "保存")
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
-                    .pointingHandCursor(isDirty && !isSaving && pendingDisk == nil)
-                    .disabled(!isDirty || isSaving || pendingDisk != nil)
+                    .pointingHandCursor(state.isDirty && !state.isSaving && state.pendingDisk == nil)
+                    .disabled(!state.isDirty || state.isSaving || state.pendingDisk != nil)
                     .help("保存当前文件 (⌘S)")
                 }
 
                 Button {
-                    reloadToken += 1
+                    state.reloadToken += 1
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11.5))
@@ -337,11 +351,11 @@ struct DocumentPaneView: View {
 
             Divider().opacity(0.45)
 
-            if !errorMessage.isEmpty {
+            if !state.errorMessage.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(MacTheme.dangerRed)
-                    Text(errorMessage)
+                    Text(state.errorMessage)
                         .font(.system(size: 12))
                         .foregroundStyle(MacTheme.dangerRed)
                     Spacer()
@@ -351,7 +365,7 @@ struct DocumentPaneView: View {
                 .background(MacTheme.dangerRed.opacity(0.08))
             }
 
-            if let disk = pendingDisk {
+            if let disk = state.pendingDisk {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.circle.fill")
                         .foregroundStyle(MacTheme.editAmber)
@@ -378,9 +392,9 @@ struct DocumentPaneView: View {
                 .background(MacTheme.editAmber.opacity(0.12))
             }
 
-            if showDiff, isMarkdown {
-                let baseText = isDirty ? (result?.content ?? "") : (history.first?.content ?? "")
-                let nextText = pendingDisk?.content ?? parts.joined()
+            if state.showDiff, isMarkdown {
+                let baseText = state.isDirty ? (state.result?.content ?? "") : (state.history.first?.content ?? "")
+                let nextText = state.pendingDisk?.content ?? state.parts.joined()
                 let diff = DocumentText.changedBlock(before: baseText, after: nextText)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
@@ -409,36 +423,36 @@ struct DocumentPaneView: View {
                 Divider().opacity(0.45)
             }
 
-            if parts.count > 1 && (isMarkdown || result?.kind == .text) {
+            if state.parts.count > 1 && (isMarkdown || state.result?.kind == .text) {
                 HStack(spacing: 8) {
                     Button("上一段") {
-                        currentPage = max(0, currentPage - 1)
+                        state.currentPage = max(0, state.currentPage - 1)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                    .pointingHandCursor(currentPage > 0)
-                    .disabled(currentPage == 0)
+                    .pointingHandCursor(state.currentPage > 0)
+                    .disabled(state.currentPage == 0)
 
                     Menu {
-                        ForEach(0..<parts.count, id: \.self) { idx in
-                            Button("第 \(idx + 1) / \(parts.count) 段") {
-                                currentPage = idx
+                        ForEach(0..<state.parts.count, id: \.self) { idx in
+                            Button("第 \(idx + 1) / \(state.parts.count) 段") {
+                                state.currentPage = idx
                             }
                         }
                     } label: {
-                        Text("\(currentPage + 1) / \(parts.count)")
+                        Text("\(state.currentPage + 1) / \(state.parts.count)")
                             .font(.system(size: 11.5, design: .monospaced))
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
 
                     Button("下一段") {
-                        currentPage = min(parts.count - 1, currentPage + 1)
+                        state.currentPage = min(state.parts.count - 1, state.currentPage + 1)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                    .pointingHandCursor(currentPage < parts.count - 1)
-                    .disabled(currentPage >= parts.count - 1)
+                    .pointingHandCursor(state.currentPage < state.parts.count - 1)
+                    .disabled(state.currentPage >= state.parts.count - 1)
                 }
                 .padding(.vertical, 5)
                 .frame(maxWidth: .infinity)
@@ -449,14 +463,14 @@ struct DocumentPaneView: View {
             contentBody
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if !noticeMessage.isEmpty {
+            if !state.noticeMessage.isEmpty {
                 HStack {
-                    Text(noticeMessage)
+                    Text(state.noticeMessage)
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(noticeMessage == "已保存" ? Color.accentColor : MacTheme.dangerRed)
+                        .foregroundStyle(state.noticeMessage == "已保存" ? Color.accentColor : MacTheme.dangerRed)
                     Spacer()
                     Button {
-                        noticeMessage = ""
+                        state.noticeMessage = ""
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10))
@@ -482,9 +496,9 @@ struct DocumentPaneView: View {
 
                 Spacer(minLength: 4)
 
-                if !history.isEmpty {
+                if !state.history.isEmpty {
                     Menu {
-                        ForEach(Array(history.enumerated()), id: \.offset) { idx, snapshot in
+                        ForEach(Array(state.history.enumerated()), id: \.offset) { idx, snapshot in
                             Button("恢复前 \(idx + 1) 个版本") {
                                 Task { await saveCurrent(restore: snapshot) }
                             }
@@ -495,11 +509,11 @@ struct DocumentPaneView: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
-                    .disabled(isDirty || isSaving)
+                    .disabled(state.isDirty || state.isSaving)
                 }
 
-                if host.isEmpty && errorMessage.isEmpty {
-                    if result != nil && result?.kind != .directory {
+                if host.isEmpty && state.errorMessage.isEmpty {
+                    if state.result != nil && state.result?.kind != .directory {
                         Button("快速查看") {
                             model.quickLookFile(currentRequest)
                         }
@@ -518,7 +532,7 @@ struct DocumentPaneView: View {
                     .foregroundStyle(MacTheme.textSecondary)
                     .pointingHandCursor()
 
-                    if result != nil && result?.kind != .directory {
+                    if state.result != nil && state.result?.kind != .directory {
                         Button {
                             model.openInDefaultApp(currentRequest)
                         } label: {
@@ -535,7 +549,8 @@ struct DocumentPaneView: View {
             .padding(.vertical, 7)
             .background(MacTheme.windowBackground.opacity(0.65))
         }
-        .task(id: "\(isVisible)-\(host)-\(cwd)-\(file)-\(reloadToken)") {
+        .disabled(state.isSaving)
+        .task(id: "\(isVisible)-\(host)-\(cwd)-\(file)-\(state.reloadToken)") {
             guard isVisible else { return }
             await pollLoop()
         }
@@ -547,7 +562,7 @@ struct DocumentPaneView: View {
 
     @ViewBuilder
     private var contentBody: some View {
-        if let item = result {
+        if let item = state.result {
             switch item.kind {
             case .directory:
                 ScrollView {
@@ -593,19 +608,19 @@ struct DocumentPaneView: View {
                 }
 
             case .markdown:
-                let currentText = currentPage < parts.count ? parts[currentPage] : ""
-                if isEditingMarkdown {
+                let currentText = state.currentPage < state.parts.count ? state.parts[state.currentPage] : ""
+                if state.isEditingMarkdown {
                     VSplitView {
                         TextEditor(text: Binding(
-                            get: { currentPage < parts.count ? parts[currentPage] : "" },
+                            get: { state.currentPage < state.parts.count ? state.parts[state.currentPage] : "" },
                             set: { newVal in
-                                guard currentPage < parts.count else { return }
-                                let preserved = parts[currentPage].contains("\r\n")
+                                guard state.currentPage < state.parts.count else { return }
+                                let preserved = state.parts[state.currentPage].contains("\r\n")
                                     ? newVal.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\r\n")
                                     : newVal
-                                parts[currentPage] = preserved
+                                state.parts[state.currentPage] = preserved
                                 markDirty(true)
-                                noticeMessage = ""
+                                state.noticeMessage = ""
                             }
                         ))
                         .font(MacTheme.codeFont)
@@ -630,13 +645,13 @@ struct DocumentPaneView: View {
                 }
 
             case .text:
-                let currentText = currentPage < parts.count ? parts[currentPage] : ""
+                let currentText = state.currentPage < state.parts.count ? state.parts[state.currentPage] : ""
                 let ext = (file as NSString).pathExtension.lowercased()
                 SelectableCodeTextView(
                     code: currentText,
                     language: ext,
                     colorScheme: colorScheme,
-                    handle: editorHandle,
+                    handle: state.editorHandle,
                     onAskAI: onAskAI
                 )
 
@@ -658,7 +673,8 @@ struct DocumentPaneView: View {
                 if let bytes = item.bytes {
                     NativePdfEditorView(
                         bytes: bytes,
-                        handle: editorHandle,
+                        edits: $state.pdfEdits,
+                        handle: state.editorHandle,
                         onChanged: { dirty in markDirty(dirty) },
                         onAskAI: onAskAI
                     )
@@ -669,10 +685,10 @@ struct DocumentPaneView: View {
                 if let bytes = item.bytes {
                     WordWebEditorView(
                         bytes: bytes,
-                        handle: editorHandle,
+                        handle: state.editorHandle,
                         onChanged: { markDirty(true) },
                         onSaveShortcut: { Task { await saveCurrent(restore: nil) } },
-                        onError: { msg in noticeMessage = msg },
+                        onError: { msg in state.noticeMessage = msg },
                         onAskAI: onAskAI
                     )
                     .id(item.version)
@@ -699,7 +715,7 @@ struct DocumentPaneView: View {
             case .unchanged:
                 EmptyView()
             }
-        } else if errorMessage.isEmpty {
+        } else if state.errorMessage.isEmpty {
             ProgressView("正在读取…")
                 .controlSize(.small)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -721,55 +737,57 @@ struct DocumentPaneView: View {
     }
 
     private func markDirty(_ dirty: Bool) {
-        guard dirty != isDirty else { return }
-        isDirty = dirty
+        guard dirty != state.isDirty else { return }
+        state.isDirty = dirty
         onDirtyChanged(dirty)
     }
 
     private func applyLoaded(_ data: FileResult, rememberHistory: Bool) {
-        if rememberHistory, let prev = result, prev.version != data.version, prev.kind.isEditable, prev.kind == data.kind {
-            history = Array(([prev] + history).prefix(3))
+        if rememberHistory, let prev = state.result, prev.version != data.version, prev.kind.isEditable, prev.kind == data.kind {
+            state.history = Array(([prev] + state.history).prefix(3))
         }
-        result = data
-        pendingDisk = nil
-        errorMessage = ""
-        noticeMessage = ""
+        state.pdfEdits = []
+        state.editorHandle = DocumentEditorHandle()
+        state.result = data
+        state.pendingDisk = nil
+        state.errorMessage = ""
+        state.noticeMessage = ""
         markDirty(false)
-        showDiff = false
+        state.showDiff = false
         let fmt = DateFormatter()
         fmt.dateFormat = "HH:mm:ss"
-        lastSyncText = fmt.string(from: Date())
+        state.lastSyncText = fmt.string(from: Date())
 
         if (data.kind == .markdown || data.kind == .text), let text = data.content {
             let chunks = DocumentText.sections(text)
-            parts = chunks
-            currentPage = min(currentPage, max(0, chunks.count - 1))
+            state.parts = chunks
+            state.currentPage = min(state.currentPage, max(0, chunks.count - 1))
         } else {
-            parts = [""]
-            currentPage = 0
+            state.parts = [""]
+            state.currentPage = 0
         }
     }
 
     private func pollLoop() async {
         while !Task.isCancelled && isVisible {
-            if !isSaving {
+            if !state.isSaving {
                 do {
-                    let prevVersion = pendingDisk?.version ?? result?.version
+                    let prevVersion = state.pendingDisk?.version ?? state.result?.version
                     let req = FileRequest(host: host, cwd: cwd, file: file, version: prevVersion)
                     let data = try await model.previewFile(req)
                     if Task.isCancelled { return }
-                    if !isSaving && data.kind != .unchanged {
-                        if isDirty {
-                            pendingDisk = data
+                    if !state.isSaving && (state.pendingDisk?.version ?? state.result?.version) == prevVersion && data.kind != .unchanged {
+                        if state.isDirty {
+                            state.pendingDisk = data
                         } else {
                             applyLoaded(data, rememberHistory: true)
                         }
                     }
-                    errorMessage = ""
+                    state.errorMessage = ""
                 } catch {
                     if Task.isCancelled { return }
                     let msg = error.localizedDescription
-                    errorMessage = msg
+                    state.errorMessage = msg
                     if msg.contains("项目之外") || msg.contains("路径无效") || msg.contains("请先打开") || msg.contains("请先连接") {
                         return
                     }
@@ -781,7 +799,7 @@ struct DocumentPaneView: View {
     }
 
     private func saveCurrent(restore: FileResult?) async {
-        guard !isSaving, let current = result, pendingDisk == nil, (restore != nil || isDirty) else { return }
+        guard !state.isSaving, let current = state.result, state.pendingDisk == nil, (restore != nil || state.isDirty) else { return }
         if restore != nil {
             let alert = NSAlert()
             alert.alertStyle = .warning
@@ -800,9 +818,9 @@ struct DocumentPaneView: View {
             guard alert.runModal() == .alertSecondButtonReturn else { return }
         }
 
-        isSaving = true
-        noticeMessage = ""
-        defer { isSaving = false }
+        state.isSaving = true
+        state.noticeMessage = ""
+        defer { state.isSaving = false }
 
         do {
             let contentToSave: String?
@@ -818,7 +836,7 @@ struct DocumentPaneView: View {
                     throw CoreError("未取得可恢复的历史内容。")
                 }
             } else if isMarkdown {
-                let merged = parts.joined()
+                let merged = state.parts.joined()
                 contentToSave = merged
                 guard let data = merged.data(using: .utf8) else {
                     throw CoreError("编码 Markdown 失败。")
@@ -826,7 +844,7 @@ struct DocumentPaneView: View {
                 bytesToSave = data
             } else {
                 contentToSave = nil
-                guard let serializer = editorHandle.serialize else {
+                guard let serializer = state.editorHandle.serialize else {
                     throw CoreError("编辑器尚未就绪，无法保存。")
                 }
                 bytesToSave = try await serializer()
@@ -841,15 +859,15 @@ struct DocumentPaneView: View {
                 bytes: isOffice ? bytesToSave : nil
             )
             applyLoaded(updated, rememberHistory: true)
-            noticeMessage = "已保存"
+            state.noticeMessage = "已保存"
         } catch {
-            noticeMessage = error.localizedDescription
+            state.noticeMessage = error.localizedDescription
         }
     }
 
     private func askFromCurrentSelection() {
-        if isOffice || result?.kind == .text {
-            editorHandle.requestSelection?()
+        if isOffice || state.result?.kind == .text {
+            state.editorHandle.requestSelection?()
             return
         }
         if let tv = NSApp.keyWindow?.firstResponder as? NSTextView {
@@ -862,7 +880,7 @@ struct DocumentPaneView: View {
                 }
             }
         }
-        noticeMessage = "请先选中文字（Markdown 需点按「编辑」后选字），再点按「问 AI」。"
+        state.noticeMessage = "请先选中文字（Markdown 需点按「编辑」后选字），再点按「问 AI」。"
     }
 }
 

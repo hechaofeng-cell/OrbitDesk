@@ -29,6 +29,7 @@ public enum ProjectFileService {
 
     // Fixed POSIX sh header/scripts matching OrbitDesk security model (paths framed on stdin).
     private static let remoteHeader = """
+    if [ -n "${ZSH_VERSION:-}" ]; then setopt NONOMATCH; fi
     IFS= read -r root && IFS= read -r target && IFS= read -r previous || exit 2
     cd -P "$root" || exit 3
     base=$PWD
@@ -354,32 +355,12 @@ public enum ProjectFileService {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
                 proc.arguments = args
-                let inPipe = Pipe()
-                let outPipe = Pipe()
-                proc.standardInput = inPipe
-                proc.standardOutput = outPipe
-                proc.standardError = FileHandle.nullDevice
-
-                let timer = DispatchWorkItem { if proc.isRunning { proc.terminate() } }
-                DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: timer)
-
                 do {
-                    try proc.run()
                     var header = [req.cwd, file, version, ""].joined(separator: "\n")
-                    if let bytes {
-                        header += "\(bytes.count)\n"
-                    }
-                    if let headerData = header.data(using: .utf8) {
-                        inPipe.fileHandleForWriting.write(headerData)
-                    }
-                    if let bytes, !bytes.isEmpty {
-                        inPipe.fileHandleForWriting.write(bytes)
-                    }
-                    try? inPipe.fileHandleForWriting.close()
-                    let output = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    proc.waitUntilExit()
-                    timer.cancel()
-
+                    if let bytes { header += "\(bytes.count)\n" }
+                    var input = Data(header.utf8)
+                    if let bytes { input.append(bytes) }
+                    let output = try BoundedProcess().run(proc, input: input, timeout: 60, outputLimit: 65 * 1024 * 1024).out
                     let code = proc.terminationStatus
                     if code == 7 {
                         continuation.resume(throwing: CoreError("预览文件超过 64 MB。"))
@@ -398,7 +379,6 @@ public enum ProjectFileService {
                     }
                     continuation.resume(returning: output)
                 } catch {
-                    timer.cancel()
                     continuation.resume(throwing: error)
                 }
             }

@@ -190,6 +190,7 @@ struct CommandPaletteOverlay: View {
             .padding(.top, 74)
         }
         .onAppear {
+            if !model.workbenchReady && !model.loadingWorkbench { model.reloadWorkbenchData() }
             searchFocused = true
             selectedIndex = 0
             indexCurrentLocalProjectFiles()
@@ -303,7 +304,7 @@ struct CommandPaletteOverlay: View {
 
         list.append(CommandPaletteItem(
             id: "act-new-todo", category: "操作", icon: "checklist", iconColor: MacTheme.editAmber,
-            title: "切换到待办清单", subtitle: "未完成 \(model.todos.filter { !$0.completed }.count) 项", shortcut: "⌥3"
+            title: "切换到待办清单", subtitle: "未完成 \(model.todos.filter { !$0.completed }.count) 项", shortcut: "⌥4"
         ) {
             model.activeMode = .todos
         })

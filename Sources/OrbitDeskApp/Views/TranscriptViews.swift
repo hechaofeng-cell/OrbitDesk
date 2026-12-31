@@ -2,43 +2,10 @@ import AppKit
 import OrbitDeskCore
 import SwiftUI
 
-enum TranscriptRow: Identifiable {
-    case message(ChatMessage)
-    case tools(id: String, commands: [String])
-
-    var id: String {
-        switch self {
-        case .message(let m): m.id.uuidString
-        case .tools(let id, _): id
-        }
-    }
-
-    static func group(_ messages: [ChatMessage]) -> [TranscriptRow] {
-        var rows: [TranscriptRow] = []
-        for msg in messages {
-            if msg.role == .assistant {
-                let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.hasPrefix("::browser-complete{title=\""), trimmed.hasSuffix("\"}") {
-                    continue
-                }
-            }
-            if msg.role == .tool {
-                if case .tools(let id, var cmds) = rows.last {
-                    cmds.append(msg.text)
-                    rows[rows.count - 1] = .tools(id: id, commands: cmds)
-                } else {
-                    rows.append(.tools(id: "tools-\(msg.id.uuidString)", commands: [msg.text]))
-                }
-            } else {
-                rows.append(.message(msg))
-            }
-        }
-        return rows
-    }
-}
-
 struct TranscriptListView: View {
     let messages: [ChatMessage]
+    let project: String?
+    let live: Bool
     let onOpenFile: (String) -> Void
     let onForkTurn: ((String) -> Void)?
     var onReusePrompt: ((String) -> Void)? = nil
@@ -46,44 +13,38 @@ struct TranscriptListView: View {
     var onUserTurnAppear: ((UUID) -> Void)? = nil
 
     var body: some View {
-        let rows = TranscriptRow.group(messages)
-        LazyVStack(alignment: .leading, spacing: 14) {
-            ForEach(rows) { row in
-                switch row {
-                case .tools(_, let commands):
-                    ToolGroupCard(commands: commands)
-                case .message(let msg):
-                    switch msg.role {
-                    case .user:
-                        UserBubbleView(
-                            text: msg.text,
-                            attachments: msg.attachments,
-                            isHighlighted: highlightedTurnId == msg.id,
-                            onReusePrompt: onReusePrompt
-                        )
-                        .id("turn-\(msg.id.uuidString)")
-                        .onAppear {
-                            onUserTurnAppear?(msg.id)
-                        }
-                    case .assistant:
-                        AssistantTurnView(
-                            text: msg.text,
-                            turnId: msg.turn,
-                            onOpenFile: onOpenFile,
-                            onForkTurn: onForkTurn
-                        )
-                    case .file:
-                        FileChangeChip(path: msg.text, onOpen: { onOpenFile(msg.text) })
-                    case .notice:
-                        Text(msg.text)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(MacTheme.textSecondary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(MacTheme.subtleFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    case .tool:
-                        EmptyView()
+        let previewID = messages.last(where: { $0.activity?.kind == .command && $0.activity?.output.isEmpty == false })?.id
+        LazyVStack(alignment: .leading, spacing: 13) {
+            ForEach(messages) { msg in
+                switch msg.role {
+                case .user:
+                    UserBubbleView(
+                        text: msg.text,
+                        attachments: msg.attachments,
+                        isHighlighted: highlightedTurnId == msg.id,
+                        onReusePrompt: onReusePrompt
+                    )
+                    .id("turn-\(msg.id.uuidString)")
+                    .onAppear {
+                        onUserTurnAppear?(msg.id)
                     }
+                case .assistant:
+                    if !msg.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("::browser-complete{") {
+                        AssistantTurnView(text: msg.text, turnId: msg.turn, usage: msg.usage, project: project,
+                                          onOpenFile: onOpenFile, onForkTurn: onForkTurn)
+                    }
+                case .file:
+                    FileChangeChip(path: msg.text, onOpen: { onOpenFile(msg.text) })
+                case .notice:
+                    Text(msg.text)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(MacTheme.textSecondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(MacTheme.subtleFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                case .tool:
+                    ToolActivityView(activity: msg.activity ?? ToolActivity(title: msg.text),
+                                     project: project, onOpen: onOpenFile, live: live, preview: previewID == msg.id)
                 }
             }
         }
@@ -163,7 +124,7 @@ struct SelectableBubbleText: NSViewRepresentable {
         layoutManager.ensureLayout(for: container)
         let used = layoutManager.usedRect(for: container)
         let extra = layoutManager.extraLineFragmentRect
-        let measuredHeight = max(used.height, extra.height > 0 ? extra.maxY : 0)
+        let measuredHeight = attributed.string.hasSuffix("\n") ? max(used.height, extra.maxY) : used.height
         return CGSize(
             width: min(maxWidth, ceil(used.width) + 2),
             height: max(ceil(measuredHeight), 20)
@@ -189,16 +150,16 @@ private struct UserBubbleView: View {
                 }
 
                 if !text.isEmpty {
-                    SelectableBubbleText(text: text)
+                    SelectableBubbleText(text: text.trimmingCharacters(in: .newlines))
                         .padding(.horizontal, 15)
                         .padding(.vertical, 10)
                         .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
                                 .fill(Color.accentColor.opacity(isHighlighted ? 0.22 : 0.11))
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(Color.accentColor.opacity(isHighlighted ? 0.65 : 0.16), lineWidth: isHighlighted ? 1.4 : 0.75)
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .stroke(Color.accentColor.opacity(isHighlighted ? 0.65 : 0), lineWidth: isHighlighted ? 1.4 : 0.75)
                         )
                         .animation(.easeOut(duration: 0.25), value: isHighlighted)
 
@@ -231,7 +192,7 @@ private struct UserBubbleView: View {
                         }
                     }
                     .padding(.trailing, 4)
-                    .opacity(hovered || copied ? 1 : 0.45)
+                    .opacity(hovered || copied ? 1 : 0)
                     .animation(.easeOut(duration: 0.15), value: hovered)
                 }
             }
@@ -277,83 +238,11 @@ struct FileChangeChip: View {
     }
 }
 
-struct ToolGroupCard: View {
-    let commands: [String]
-    @State private var expanded = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.snappy(duration: 0.18)) {
-                    expanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(MacTheme.textTertiary)
-                        .frame(width: 10)
-                    Image(systemName: "terminal")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(MacTheme.textSecondary)
-                    Text("执行详情 · \(commands.count) 条")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(MacTheme.textSecondary)
-                    if !expanded, let latest = commands.last {
-                        Text(latest.replacingOccurrences(of: "\n", with: " "))
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(MacTheme.textTertiary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    Spacer(minLength: 4)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .contentShape(Rectangle())
-                .pointingHandCursor()
-            }
-            .buttonStyle(.plain)
-
-            if expanded {
-                Divider().opacity(0.55)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(commands.enumerated()), id: \.offset) { idx, cmd in
-                            HStack(alignment: .top, spacing: 8) {
-                                Text("\(idx + 1)")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(MacTheme.textTertiary)
-                                    .frame(width: 20, alignment: .trailing)
-                                    .padding(.top, 1)
-                                Text(cmd)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(MacTheme.textPrimary)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            if idx < commands.count - 1 {
-                                Divider().opacity(0.35).padding(.leading, 36)
-                            }
-                        }
-                    }
-                }
-                .frame(maxHeight: 240)
-            }
-        }
-        .background(MacTheme.subtleFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .stroke(MacTheme.hairline, lineWidth: 0.75)
-        )
-    }
-}
-
 private struct AssistantTurnView: View {
     let text: String
     let turnId: String?
+    let usage: ReplyUsage?
+    let project: String?
     let onOpenFile: (String) -> Void
     let onForkTurn: ((String) -> Void)?
 
@@ -362,7 +251,8 @@ private struct AssistantTurnView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            RichMarkdownView(markdown: text, onOpenFile: onOpenFile)
+            RichMarkdownView(markdown: text, transcriptProject: project, onOpenFile: onOpenFile)
+            if let usage { ReplyUsageLine(usage: usage) }
 
             HStack(spacing: 12) {
                 Button {
@@ -392,10 +282,11 @@ private struct AssistantTurnView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .opacity(hovered || copied ? 1 : 0.45)
+            .opacity(hovered || copied ? 1 : 0)
+            .frame(height: 6, alignment: .top)
             .animation(.easeOut(duration: 0.15), value: hovered)
         }
-        .padding(.vertical, 4)
+        .padding(.top, 3)
         .onHover { hovered = $0 }
     }
 }
@@ -404,6 +295,7 @@ private struct AssistantTurnView: View {
 
 struct RichMarkdownView: View {
     let markdown: String
+    var transcriptProject: String? = nil
     var imageBaseDirectory: String? = nil
     var noteRelativePath: String? = nil
     let onOpenFile: (String) -> Void
@@ -414,7 +306,7 @@ struct RichMarkdownView: View {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .heading(let level, let content):
-                    inlineText(content)
+                    inlineText(content, size: headingSize(level), bold: true)
                         .font(.system(size: headingSize(level), weight: .semibold))
                         .foregroundStyle(MacTheme.textPrimary)
                         .padding(.top, level <= 2 ? 6 : 3)
@@ -424,12 +316,16 @@ struct RichMarkdownView: View {
                         .lineSpacing(4.5)
                         .foregroundStyle(MacTheme.textPrimary)
                 case .image(let alt, let source):
-                    MarkdownImageCard(
-                        alt: alt,
-                        source: source,
-                        baseDirectory: imageBaseDirectory,
-                        noteRelativePath: noteRelativePath
-                    )
+                    if let transcriptProject, !source.contains("://") {
+                        TranscriptImage(path: source.removingPercentEncoding ?? source, project: transcriptProject, onOpen: onOpenFile)
+                    } else {
+                        MarkdownImageCard(
+                            alt: alt,
+                            source: source,
+                            baseDirectory: imageBaseDirectory,
+                            noteRelativePath: noteRelativePath
+                        )
+                    }
                 case .code(let lang, let code):
                     CodeBlockCard(language: lang, code: code)
                 case .quote(let content):
@@ -437,7 +333,7 @@ struct RichMarkdownView: View {
                         RoundedRectangle(cornerRadius: 2)
                             .fill(Color.accentColor.opacity(0.6))
                             .frame(width: 3)
-                        inlineText(content)
+                        inlineText(content, size: 13.5)
                             .font(.system(size: 13.5))
                             .lineSpacing(4)
                             .foregroundStyle(MacTheme.textSecondary)
@@ -499,7 +395,16 @@ struct RichMarkdownView: View {
         }
     }
 
-    private func inlineText(_ raw: String) -> Text {
+    @ViewBuilder
+    private func inlineText(_ raw: String, size: CGFloat = 14, bold: Bool = false) -> some View {
+        if let math = MarkdownMath(raw) {
+            MathText(content: math, prepared: rewriteInlineFileLinks(math.markdown), size: size, bold: bold)
+        } else {
+            nativeText(raw)
+        }
+    }
+
+    private func nativeText(_ raw: String) -> Text {
         let prepared = rewriteInlineFileLinks(raw)
         if let attr = try? AttributedString(
             markdown: prepared,
@@ -631,6 +536,16 @@ private struct CodeBlockCard: View {
 }
 
 private struct MarkdownTableView: View {
+    @ViewBuilder
+    private func tableText(_ text: String, bold: Bool = false) -> some View {
+        if let math = MarkdownMath(text) {
+            MathText(content: math, prepared: math.markdown, size: 12.5, bold: bold)
+                .frame(width: 180)
+        } else {
+            Text(text)
+        }
+    }
+
     let headers: [String]
     let rows: [[String]]
     let onOpenFile: (String) -> Void
@@ -640,7 +555,7 @@ private struct MarkdownTableView: View {
             Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                 GridRow {
                     ForEach(Array(headers.enumerated()), id: \.offset) { _, h in
-                        Text(h)
+                        tableText(h, bold: true)
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(MacTheme.textPrimary)
                             .padding(.horizontal, 10)
@@ -654,7 +569,7 @@ private struct MarkdownTableView: View {
                     GridRow {
                         ForEach(0..<headers.count, id: \.self) { cIdx in
                             let val = cIdx < row.count ? row[cIdx] : ""
-                            Text(val)
+                            tableText(val)
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(MacTheme.textPrimary)
                                 .padding(.horizontal, 10)
@@ -688,6 +603,9 @@ private struct MarkdownImageCard: View {
         return URL(string: source)
     }
 
+    @State private var localImage: NSImage?
+    @State private var loadedURL: URL?
+
     private var localFileURL: URL? {
         guard remoteURL == nil else { return nil }
         let base = baseDirectory ?? ""
@@ -696,7 +614,7 @@ private struct MarkdownImageCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if let localURL = localFileURL, let nsImage = NSImage(contentsOf: localURL) {
+            if let localURL = loadedURL, let nsImage = localImage {
                 Button {
                     NSWorkspace.shared.open(localURL)
                 } label: {
@@ -745,6 +663,16 @@ private struct MarkdownImageCard: View {
             }
         }
         .padding(.vertical, 4)
+        .task(id: localFileURL) {
+            let url = localFileURL
+            loadedURL = nil
+            localImage = nil
+            guard let url else { return }
+            let bytes = await Task.detached(priority: .utility) { try? Data(contentsOf: url) }.value
+            guard !Task.isCancelled, let bytes else { return }
+            localImage = NSImage(data: bytes)
+            loadedURL = url
+        }
     }
 
     private func missingPlaceholder(_ text: String) -> some View {
@@ -764,175 +692,48 @@ private struct MarkdownImageCard: View {
     }
 }
 
-private enum MarkdownBlock {
-    case heading(Int, String)
-    case paragraph(String)
-    case image(String, String)
-    case code(String, String)
-    case quote(String)
-    case list(Bool, [String])
-    case table([String], [[String]])
-    case divider
+struct ReplyUsageLine: View {
+    let usage: ReplyUsage
+    @State private var expanded = false
 
-    static func parse(_ source: String) -> [MarkdownBlock] {
-        let lines = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
-        var blocks: [MarkdownBlock] = []
-        var i = 0
-
-        while i < lines.count {
-            let line = lines[i]
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty {
-                i += 1
-                continue
+    private var details: String {
+        var lines = ["本轮合计 \(usage.total.formatted()) tokens"]
+        if let cached = usage.cached { lines.append("缓存输入 \(cached.formatted())") }
+        if let reasoning = usage.reasoning { lines.append("推理输出 \(reasoning.formatted())") }
+        if let seconds = usage.seconds {
+            lines.append("计时 \(seconds.formatted(.number.precision(.fractionLength(1)))) 秒")
+            if usage.excludedToolSeconds > 0 {
+                lines.append("已扣除工具执行 \(usage.excludedToolSeconds.formatted(.number.precision(.fractionLength(1)))) 秒")
             }
+            lines.append("输出 token ÷ 计时，含模型等待时间。")
+        }
+        return lines.joined(separator: "\n")
+    }
 
-            // Fenced code block
-            if trimmed.hasPrefix("```") {
-                let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                var codeLines: [String] = []
-                i += 1
-                while i < lines.count && !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-                    codeLines.append(lines[i])
-                    i += 1
-                }
-                if i < lines.count { i += 1 }
-                blocks.append(.code(lang, codeLines.joined(separator: "\n")))
-                continue
-            }
-
-            // Horizontal rule
-            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-                blocks.append(.divider)
-                i += 1
-                continue
-            }
-
-            // Standalone Markdown image: ![alt](source)
-            if let img = parseImageLine(trimmed) {
-                blocks.append(.image(img.alt, img.source))
-                i += 1
-                continue
-            }
-
-            // Heading
-            if trimmed.hasPrefix("#") {
-                let hashes = trimmed.prefix(while: { $0 == "#" }).count
-                if hashes >= 1 && hashes <= 6 {
-                    let rest = trimmed.dropFirst(hashes)
-                    if rest.first == " " {
-                        blocks.append(.heading(hashes, String(rest.dropFirst())))
-                        i += 1
-                        continue
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 9) {
+                    Text("输入 \(usage.input.formatted())")
+                    Text("输出 \(usage.output.formatted())")
+                    Text("·")
+                    Text("\(usage.total.formatted()) tokens")
+                    if let rate = usage.rate {
+                        Text("·")
+                        Image(systemName: "speedometer")
+                        Text(usage.excludedToolSeconds > 0 ? "估算均速" : "整轮均速")
+                        Text("\(rate.formatted(.number.precision(.fractionLength(1)))) tok/s")
                     }
                 }
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
+                .contentShape(Rectangle())
             }
-
-            // Blockquote
-            if trimmed.hasPrefix(">") {
-                var quoteLines: [String] = []
-                while i < lines.count {
-                    let t = lines[i].trimmingCharacters(in: .whitespaces)
-                    guard t.hasPrefix(">") else { break }
-                    var content = String(t.dropFirst())
-                    if content.hasPrefix(" ") { content.removeFirst() }
-                    quoteLines.append(content)
-                    i += 1
-                }
-                blocks.append(.quote(quoteLines.joined(separator: "\n")))
-                continue
-            }
-
-            // GFM Table
-            if trimmed.contains("|"),
-               i + 1 < lines.count,
-               isTableSeparator(lines[i + 1]) {
-                let headers = splitTableRow(trimmed)
-                i += 2
-                var rows: [[String]] = []
-                while i < lines.count {
-                    let rowLine = lines[i].trimmingCharacters(in: .whitespaces)
-                    guard !rowLine.isEmpty && rowLine.contains("|") else { break }
-                    rows.append(splitTableRow(rowLine))
-                    i += 1
-                }
-                blocks.append(.table(headers, rows))
-                continue
-            }
-
-            // Unordered list
-            if isUnorderedListItem(trimmed) {
-                var items: [String] = []
-                while i < lines.count {
-                    let t = lines[i].trimmingCharacters(in: .whitespaces)
-                    guard isUnorderedListItem(t) else { break }
-                    items.append(String(t.dropFirst(2)))
-                    i += 1
-                }
-                blocks.append(.list(false, items))
-                continue
-            }
-
-            // Ordered list
-            if let firstText = stripOrderedPrefix(trimmed) {
-                var items: [String] = [firstText]
-                i += 1
-                while i < lines.count {
-                    let t = lines[i].trimmingCharacters(in: .whitespaces)
-                    guard let nextItem = stripOrderedPrefix(t) else { break }
-                    items.append(nextItem)
-                    i += 1
-                }
-                blocks.append(.list(true, items))
-                continue
-            }
-
-            // Paragraph
-            var paraLines: [String] = []
-            while i < lines.count {
-                let cur = lines[i]
-                let t = cur.trimmingCharacters(in: .whitespaces)
-                if t.isEmpty || t.hasPrefix("```") || t.hasPrefix("#") || t.hasPrefix(">")
-                    || t == "---" || parseImageLine(t) != nil || isUnorderedListItem(t) || stripOrderedPrefix(t) != nil {
-                    break
-                }
-                paraLines.append(cur)
-                i += 1
-            }
-            blocks.append(.paragraph(paraLines.joined(separator: "\n")))
+            .buttonStyle(.plain)
+            .help(details)
+            if expanded { Text(details).textSelection(.enabled) }
         }
-
-        return blocks
-    }
-
-    private static func parseImageLine(_ s: String) -> (alt: String, source: String)? {
-        WorkbenchStorage.parseMarkdownImageLine(s)
-    }
-
-    private static func isUnorderedListItem(_ s: String) -> Bool {
-        s.hasPrefix("- ") || s.hasPrefix("* ") || s.hasPrefix("+ ")
-    }
-
-    private static func stripOrderedPrefix(_ s: String) -> String? {
-        let digits = s.prefix(while: \.isNumber)
-        guard !digits.isEmpty else { return nil }
-        let rest = s.dropFirst(digits.count)
-        guard rest.hasPrefix(". ") else { return nil }
-        return String(rest.dropFirst(2))
-    }
-
-    private static func isTableSeparator(_ s: String) -> Bool {
-        let trimmed = s.trimmingCharacters(in: .whitespaces)
-        guard trimmed.contains("|") && trimmed.contains("-") else { return false }
-        let allowed = CharacterSet(charactersIn: "|:- ")
-        return trimmed.unicodeScalars.allSatisfy { allowed.contains($0) }
-    }
-
-    private static func splitTableRow(_ line: String) -> [String] {
-        var s = line.trimmingCharacters(in: .whitespaces)
-        if s.hasPrefix("|") { s.removeFirst() }
-        if s.hasSuffix("|") { s.removeLast() }
-        return s.split(separator: "|", omittingEmptySubsequences: false)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
+        .font(.system(size: 11.5).monospacedDigit())
+        .foregroundStyle(MacTheme.textSecondary)
     }
 }

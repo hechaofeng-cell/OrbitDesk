@@ -165,15 +165,15 @@ public enum AntigravityCleaner {
             }
             script = """
             \(remoteBinaryPath == nil ? SSHConfig.remotePathExport : "")set -u
-            ids=""
+            set --
             while IFS= read -r cid; do
               [ -n "$cid" ] || continue
               case "$cid" in *[!a-zA-Z0-9_-]*) echo "invalid id" >&2; exit 2;; esac
-              ids="$ids $cid"
+              set -- "$@" "$cid"
             done
-            [ -n "$ids" ] || exit 0
+            [ "$#" -gt 0 ] || exit 0
             if command -v \(agyCmd) >/dev/null 2>&1 || [ -x \(agyCmd) ]; then
-              \(agyCmd) conversations clean --yes $ids
+              \(agyCmd) conversations clean --yes "$@"
             else
               echo "未找到 agy，已取消删除" >&2
               exit 1
@@ -191,25 +191,8 @@ public enum AntigravityCleaner {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
                 proc.arguments = args
-                let inPipe = Pipe()
-                let errPipe = Pipe()
-                proc.standardInput = inPipe
-                proc.standardOutput = FileHandle.nullDevice
-                proc.standardError = errPipe
-
-                let timer = DispatchWorkItem { if proc.isRunning { proc.terminate() } }
-                DispatchQueue.global().asyncAfter(deadline: .now() + 25, execute: timer)
-
                 do {
-                    try proc.run()
-                    if let data = payload.data(using: .utf8) {
-                        inPipe.fileHandleForWriting.write(data)
-                    }
-                    try? inPipe.fileHandleForWriting.close()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    proc.waitUntilExit()
-                    timer.cancel()
-
+                    let errData = try BoundedProcess().run(proc, input: Data(payload.utf8), timeout: 25).err
                     if proc.terminationStatus != 0 {
                         let detail = String(data: errData, encoding: .utf8)?
                             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -221,7 +204,6 @@ public enum AntigravityCleaner {
                     }
                     continuation.resume(returning: ())
                 } catch {
-                    timer.cancel()
                     continuation.resume(throwing: CoreError("远端清理会话异常：\(error.localizedDescription)"))
                 }
             }

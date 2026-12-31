@@ -125,7 +125,6 @@ public enum PromptAttachmentLoader {
     ]
 
     /// Loads any supported local file into an in-memory `PromptAttachment` (never writes to remote hosts).
-    @MainActor
     public static func load(from url: URL) throws -> PromptAttachment {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
@@ -135,7 +134,7 @@ public enum PromptAttachmentLoader {
             throw CoreError("「\(url.lastPathComponent)」是文件夹，请拖入具体文件作为附件。")
         }
 
-        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
         let sizeBytes = (attrs[.size] as? NSNumber)?.intValue ?? 0
         let name = url.lastPathComponent
         let ext = url.pathExtension.lowercased()
@@ -317,7 +316,6 @@ public enum PromptAttachmentLoader {
         )
     }
 
-    @MainActor
     private static func extractOfficeDocument(from url: URL, name: String, ext: String, sizeBytes: Int) throws -> PromptAttachment {
         let docType: NSAttributedString.DocumentType
         let mime: String
@@ -534,24 +532,27 @@ public enum PromptAttachmentLoader {
         let knownText = textExtensions.contains(ext) || textExtensions.contains(name.lowercased())
         let data = try Data(contentsOf: url)
 
+        let utf16 = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF])
         if !knownText {
             // Allow extensionless or uncommon text files up to 2 MB as long as they contain no NUL bytes
-            guard data.count <= 2 * 1024 * 1024, !data.contains(0) else {
+            guard data.count <= 2 * 1024 * 1024, utf16 || !data.contains(0) else {
                 throw CoreError("暂不支持将「\(name)」作为无落盘内联附件；支持图片、PDF、PPT (.pptx)、Word (.docx/.doc/.rtf)、Excel (.xlsx) 及各类文本/代码/CSV/JSON 文件。")
             }
-        } else if data.contains(0) {
+        } else if !utf16 && data.contains(0) {
             throw CoreError("「\(name)」包含二进制字节，无法按纯文本内联读取。")
         }
 
         let decoded: String?
-        if let utf8 = String(data: data, encoding: .utf8) {
+        if utf16 {
+            decoded = String(data: data, encoding: .utf16)
+        } else if let utf8 = String(data: data, encoding: .utf8) {
             decoded = utf8
         } else {
             let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
             decoded = String(data: data, encoding: gb18030) ?? String(data: data, encoding: .utf16)
         }
 
-        guard let text = decoded else {
+        guard let text = decoded, !text.utf8.contains(0) else {
             throw CoreError("无法识别「\(name)」的文本编码。")
         }
 

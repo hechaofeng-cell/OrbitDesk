@@ -19,11 +19,13 @@ if [[ -e "$MAC_ROOT/.git" ]]; then
 fi
 BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-OUTPUT_DIR="${1:-$(mktemp -d /tmp/orbitdesk-mac-native.XXXXXXXX)}"
+mkdir -p "$MAC_ROOT/.build"
+OUTPUT_DIR="${1:-$(mktemp -d "$MAC_ROOT/.build/package.XXXXXXXX")}"
 APP_BUNDLE="$OUTPUT_DIR/$APP_NAME.app"
 
 echo "==> 1. Checking offline sandboxed Word editor bundle..."
 test -s "$MAC_ROOT/Sources/OrbitDeskApp/Resources/word-editor.html"
+test -s "$MAC_ROOT/Sources/OrbitDeskApp/Resources/math.html"
 
 echo "==> 2. Compiling native arm64 SwiftUI app (release)..."
 cd "$MAC_ROOT"
@@ -32,12 +34,30 @@ BIN_PATH="$(swift build -c release --show-bin-path)"
 EXECUTABLE="$BIN_PATH/OrbitDesk"
 RESOURCE_BUNDLE="$BIN_PATH/OrbitDesk_OrbitDeskApp.bundle"
 
+REPLACING=0
+if [[ -x "$APP_BUNDLE/Contents/MacOS/$APP_NAME" ]]; then REPLACING=1; fi
+AGENT_PLIST="Contents/Library/LaunchAgents/$BUNDLE_ID.scheduler.plist"
+# Preserve an existing migrated registration without switching other installations.
+PREVIOUS_LABEL="$(plutil -extract Label raw "$APP_BUNDLE/$AGENT_PLIST" 2>/dev/null || true)"
+
 echo "==> 3. Assembling macOS .app bundle at $APP_BUNDLE ..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 cp "$EXECUTABLE" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+
+mkdir -p "$APP_BUNDLE/Contents/Library/LaunchAgents"
+cp "$SCRIPT_DIR/com.orbitdesk.macagent.scheduler.plist" "$APP_BUNDLE/Contents/Library/LaunchAgents/"
+if [[ "$PREVIOUS_LABEL" == "$BUNDLE_ID.scheduler.v2" ]]; then
+  plutil -replace Label -string "$PREVIOUS_LABEL" "$APP_BUNDLE/$AGENT_PLIST"
+fi
+cp "$BIN_PATH/OrbitDeskScheduler" "$APP_BUNDLE/Contents/MacOS/OrbitDeskScheduler"
+if [[ -n "$IDENTITY" ]]; then
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP_BUNDLE/Contents/MacOS/OrbitDeskScheduler"
+else
+  codesign --force --sign - --identifier "$BUNDLE_ID.scheduler" "$APP_BUNDLE/Contents/MacOS/OrbitDeskScheduler"
+fi
 
 if [ -d "$RESOURCE_BUNDLE" ]; then
   cp -R "$RESOURCE_BUNDLE" "$APP_BUNDLE/Contents/Resources/"
@@ -77,7 +97,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key>
   <string>$VERSION</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>$(date -u +%s)</string>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.developer-tools</string>
   <key>LSMinimumSystemVersion</key>
@@ -107,9 +127,18 @@ xattr -cr "$APP_BUNDLE" 2>/dev/null || true
 if [[ -n "$IDENTITY" ]]; then
   codesign --force --options runtime --timestamp --entitlements "$SCRIPT_DIR/OrbitDesk.entitlements" --sign "$IDENTITY" "$APP_BUNDLE"
 else
-  codesign --force --deep --sign - "$APP_BUNDLE"
+  # The helper is already signed. Deep signing would overwrite its identifier.
+  codesign --force --sign - "$APP_BUNDLE"
 fi
 codesign --verify --deep --strict "$APP_BUNDLE"
+
+# Only refresh an in-place installation. Staging a new copy must not move a registered agent.
+if [[ "$REPLACING" == 1 && -z "$IDENTITY" && "${ORBITDESK_REFRESH_SCHEDULER:-1}" == 1 ]]; then
+  "$APP_BUNDLE/Contents/MacOS/$APP_NAME" --refresh-scheduler || {
+    status=$?
+    if [[ "$status" != 2 ]]; then echo "Scheduler refresh failed ($status). Check Login Items." >&2; fi
+  }
+fi
 
 echo "==> Done! Native app ready at:"
 echo "    $APP_BUNDLE"

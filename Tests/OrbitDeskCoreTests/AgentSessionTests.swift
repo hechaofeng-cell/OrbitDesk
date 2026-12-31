@@ -119,6 +119,11 @@ struct AgentSessionTests {
                 reply(["id": id, "result": ["turn": ["id": "t1"]]])
                 reply(["method": "item/agentMessage/delta", "params": ["threadId": "existing", "itemId": "i1", "delta": "ok"]])
                 reply(["method": "item/completed", "params": ["threadId": "existing", "item": ["id": "i1", "type": "agentMessage", "text": "ok"]]])
+                reply(["method": "thread/tokenUsage/updated", "params": [
+                    "threadId": "existing", "turnId": "t1",
+                    "tokenUsage": ["last": ["inputTokens": 21, "outputTokens": 3, "totalTokens": 24],
+                                   "total": ["inputTokens": 221, "outputTokens": 43, "totalTokens": 264]]
+                ]])
                 reply(["method": "turn/completed", "params": ["threadId": "existing", "turn": ["status": "completed"]]])
             }
         }
@@ -129,7 +134,9 @@ struct AgentSessionTests {
             action: .send(id: "existing", cwd: "/tmp/test", message: "plain $(example)", permissionMode: .readOnly)
         )
         let session = AgentSession(request: req, transport: transport, emit: { events.append($0) }, confirm: { _ in false })
-        _ = try await session.run()
+        let result = try await session.run()
+        #expect(result.usage?.total == 24)
+        #expect(result.usage?.output == 3)
 
         let chunks = events.all().filter { $0.kind == .chunk }.map(\.text)
         #expect(chunks == ["ok"])
@@ -333,5 +340,94 @@ struct AgentSessionTests {
         })
         #expect(configs["model"] == "claude-opus-5-5")
         #expect(configs["thought_level"] == "high")
+    }
+}
+
+extension AgentSessionTests {
+    @Test func quotaUsesActualWindowDurations() async throws {
+        let transport = MockAgentTransport { packet, reply in
+            guard let id = packet["id"] else { return }
+            #expect(packet["method"] as? String == "account/rateLimits/read")
+            reply(["id": id, "result": ["rateLimits": [
+                "primary": ["windowDurationMins": 10080, "usedPercent": 19, "resetsAt": 1799113576],
+                "secondary": ["windowDurationMins": 300, "usedPercent": 100]
+            ]]])
+        }
+        let session = AgentSession(request: AgentRequest(target: AgentTarget(agent: .codex), action: .readQuota),
+                                   transport: transport, emit: { _ in }, confirm: { _ in false })
+        let groups = try await session.run().quota
+        #expect(groups.first?.weekly?.remaining == 81)
+        #expect(groups.first?.weekly?.reset?.timeIntervalSince1970 == 1799113576)
+        #expect(groups.first?.fiveHours?.remaining == 0)
+        #expect(groups.first?.fiveHours?.reset == nil)
+        #expect(throws: CoreError.self) { try QuotaGroup.codex([:]) }
+    }
+
+    @Test func quotaSeparatesAgyGroupsAndMissingWindows() throws {
+        let data = Data("""
+        {"command":{"data":{"groups":[
+          {"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.525,"reset_time":"2026-12-29T13:31:54Z"}]},
+          {"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":1},{"window":"5h","remaining_fraction":-1}]}
+        ]}}}
+        """.utf8)
+        let groups = try QuotaGroup.agy(data)
+        #expect(groups.count == 2)
+        #expect(groups.first?.fiveHours?.remaining == 52.5)
+        #expect(groups.first?.fiveHours?.reset != nil)
+        #expect(groups.first?.weekly == nil)
+        #expect(groups.last?.weekly?.remaining == 100)
+        #expect(groups.last?.fiveHours == nil)
+    }
+}
+
+extension AgentSessionTests {
+    @Test func toolHistoryPreservesResultsAndImages() throws {
+        let command = "/bin/bash -lc 'echo hello'"
+        let items: [[String: Any]] = [
+            ["type":"commandExecution", "id":"a", "command":command, "status":"completed",
+             "exitCode":0, "aggregatedOutput":"hello", "durationMs":480],
+            ["type":"agentMessage", "text":"answer"],
+            ["type":"imageView", "id":"b", "path":"/example/chart.png"]
+        ]
+        let messages = AgentProtocolParser.codexMessages(from: ["turns":[["items":items]]])
+        #expect(messages.map(\.role) == [.tool, .assistant, .tool])
+        #expect(messages.first?.activity?.output == "hello")
+        #expect(messages.first?.activity?.milliseconds == 480)
+        #expect(messages.first?.activity?.state == .completed)
+        #expect(messages.last?.activity?.kind == .image)
+        #expect(ToolActivity.shellBody(command) == "echo hello")
+        #expect(try JSONDecoder().decode([ChatMessage].self, from: JSONEncoder().encode(messages)) == messages)
+    }
+
+    @Test func liveCallsUpdateByIDAndPreserveOrder() throws {
+        var history = [ChatMessage]()
+        let cmd: [String: Any] = ["id":"a", "type":"commandExecution", "command":"check"]
+        history.recordTool(try #require(ToolActivity.codex(cmd, started: true)))
+        history.append(ChatMessage(role: .assistant, text: "progress"))
+        let done = cmd.merging(["exitCode": 1, "aggregatedOutput": String(repeating:"x",count:40000) + "error"]) { $1 }
+        history.recordTool(try #require(ToolActivity.codex(done)))
+        #expect(history.count == 2)
+        #expect(history[0].activity?.state == .failed)
+        #expect(history[0].activity?.output.hasSuffix("error") == true)
+        #expect((history[0].activity?.output.count ?? 0) < 33000)
+        history.recordTool(.acp(["toolCallId":"b","title":"step","kind":"execute","status":"pending"]))
+        history.recordTool(.acp(["toolCallId":"b","status":"completed","content":[["content":["text":"result"]]]]))
+        #expect(history.count == 3)
+        #expect(history.last?.text == "step")
+        #expect(history.last?.activity?.output == "result")
+        #expect(history.last?.activity?.kind == .command)
+    }
+
+    @Test func collabRetainsOrderWithoutSavingShellOutput() throws {
+        var message = CollabMessage(senderType: .agent, senderName: "test", text: "前")
+        let activity = try #require(ToolActivity.codex(["id":"1","type":"commandExecution","command":"check",
+                                                       "aggregatedOutput":"sensitive-example","exitCode":0]))
+        message.recordTool(activity)
+        message.text += "后"
+        let data = try JSONEncoder().encode(message)
+        #expect(!String(decoding: data, as: UTF8.self).contains("sensitive-example"))
+        let restored = try JSONDecoder().decode(CollabMessage.self, from: data)
+        #expect(restored.toolOffsets == [3])
+        #expect(restored.activities.first?.state == .completed)
     }
 }

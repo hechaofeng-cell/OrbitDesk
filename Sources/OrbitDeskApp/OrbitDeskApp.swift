@@ -3,6 +3,7 @@
 
 import AppKit
 import EventKit
+import ServiceManagement
 import OrbitDeskCore
 import SwiftUI
 
@@ -17,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
+            AppModel.shared.flushTodoEdits()
             guard AppModel.shared.confirmDiscardBeforeQuit() else { return .terminateCancel }
             Task { @MainActor in
                 await AppModel.shared.shutdownAll()
@@ -51,6 +53,30 @@ private func showWorkspace(_ openWindow: OpenWindowAction) {
 }
 
 @main
+enum OrbitDeskMain {
+    @MainActor static func main() {
+        guard CommandLine.arguments.dropFirst().first == "--refresh-scheduler" else {
+            OrbitDeskApp.main()
+            return
+        }
+        // An updated helper has a different code hash. Never enable a disabled service.
+        let agent = SMAppService.agent(plistName: "com.orbitdesk.macagent.scheduler.plist")
+        guard agent.status == .enabled else {
+            print("Scheduler registration unchanged (status \(agent.status.rawValue))")
+            exit(2)
+        }
+        do {
+            try agent.unregister()
+            try agent.register()
+            print("Scheduler registration status \(agent.status.rawValue)")
+            exit(agent.status == .enabled ? 0 : 3)
+        } catch {
+            print(error.localizedDescription)
+            exit(1)
+        }
+    }
+}
+
 struct OrbitDeskApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel.shared
@@ -61,7 +87,7 @@ struct OrbitDeskApp: App {
             MainWorkspaceView()
                 .environment(model)
                 .onAppear { delegate.mainWindowAction = openWindow }
-                .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in model.reminders.schedule() }
+                .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in model.reminders.storeChanged() }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.reminders.schedule() }
                 .frame(minWidth: 960, minHeight: 620)
         }
@@ -197,6 +223,11 @@ struct OrbitDeskApp: App {
             }
         }
 
+        Window("定时任务", id: "scheduled-jobs") {
+            ScheduledJobsView()
+        }
+        .defaultSize(width: 840, height: 560)
+
         Settings {
             SettingsView()
                 .environment(model)
@@ -204,6 +235,10 @@ struct OrbitDeskApp: App {
 
         MenuBarExtra("OrbitDesk", systemImage: "sparkles") {
             Button("打开 OrbitDesk") { showWorkspace(openWindow) }
+            Button("定时任务…") {
+                openWindow(id: "scheduled-jobs")
+                NSApp.activate(ignoringOtherApps: true)
+            }
 
             Button("新建对话") {
                 showWorkspace(openWindow)

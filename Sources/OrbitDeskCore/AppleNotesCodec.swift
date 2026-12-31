@@ -110,14 +110,14 @@ public enum AppleNotesCodec {
                 continue
             }
 
-            // Headings (#..####)
+            // Headings (#..#####)
             if trimmed.hasPrefix("#") {
                 let hashes = trimmed.prefix(while: { $0 == "#" }).count
-                if hashes >= 1 && hashes <= 4 {
+                if hashes >= 1 && hashes <= 5 {
                     let rest = trimmed.dropFirst(hashes)
                     if rest.first == " " {
                         let content = convertInlineMarkdownToHTML(String(rest.dropFirst()).trimmingCharacters(in: .whitespaces))
-                        let tag = "h\(min(hashes + 1, 4))"
+                        let tag = "h\(hashes + 1)"
                         htmlParts.append("<div><\(tag)>\(content)</\(tag)></div>")
                         idx += 1
                         continue
@@ -194,7 +194,7 @@ public enum AppleNotesCodec {
     // MARK: - Apple Notes HTML -> Markdown
 
     /// Converts Apple Notes HTML back into clean Markdown, stripping the leading title line so round-trips never duplicate titles.
-    public static func appleNotesHTMLToMarkdown(html: String, fallbackTitle: String) -> (title: String, body: String) {
+    public static func appleNotesHTMLToMarkdown(html: String, fallbackTitle: String, localBody: String = "", assetBaseDirectory: String? = nil) -> (title: String, body: String) {
         var s = html
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -226,7 +226,17 @@ public enum AppleNotesCodec {
         }
 
         // Preserve external <img src="https://..."> as Markdown images; keep compact placeholder for embedded binary images
-        s = convertHTMLImagesToMarkdown(s)
+        var localImages: [String: String] = [:]
+        if let base = assetBaseDirectory, s.contains("data:image/") {
+            for line in localBody.components(separatedBy: .newlines) {
+                guard let image = parseMarkdownImageLine(line.trimmingCharacters(in: .whitespaces)),
+                      let url = WorkbenchStorage.resolveNoteImageURL(image.source, workspacePath: base),
+                      let uri = encodeLocalImageDataURI(from: url) else { continue }
+                // Only restore references already present locally, never paths supplied by HTML.
+                localImages[uri] = escapeHTML(line)
+            }
+        }
+        s = convertHTMLImagesToMarkdown(s, localImages: localImages)
 
         // Convert links <a href="url">label</a> -> [label](url)
         s = replaceRegex(s, pattern: #"(?is)<a\b[^>]*href\s*=\s*"([^"]+)"[^>]*>(.*?)</a>"#, template: "[$2]($1)")
@@ -243,13 +253,13 @@ public enum AppleNotesCodec {
         // Blockquotes
         s = replaceRegex(s, pattern: #"(?is)<blockquote\b[^>]*>(.*?)</blockquote>"#, template: "\n> $1\n")
 
-        // Headings (note: Apple Notes uses <h1> for the title, <h2> -> ##, <h3> -> ###, <h4> -> ####)
+        // Reserve h1 for the note title and reverse the export offset.
         s = replaceRegex(s, pattern: #"(?is)<h1\b[^>]*>(.*?)</h1>"#, template: "\n$1\n")
-        s = replaceRegex(s, pattern: #"(?is)<h2\b[^>]*>(.*?)</h2>"#, template: "\n## $1\n")
-        s = replaceRegex(s, pattern: #"(?is)<h3\b[^>]*>(.*?)</h3>"#, template: "\n### $1\n")
-        s = replaceRegex(s, pattern: #"(?is)<h4\b[^>]*>(.*?)</h4>"#, template: "\n#### $1\n")
+        for level in 2...6 {
+            let hashes = String(repeating: "#", count: level - 1)
+            s = replaceRegex(s, pattern: #"(?is)<h\#(level)\b[^>]*>(.*?)</h\#(level)>"#, template: "\n\(hashes) $1\n")
+        }
 
-        // Horizontal rules & breaks & block containers
         s = replaceRegex(s, pattern: #"(?i)<hr\s*/?>"#, template: "\n---\n")
         s = replaceRegex(s, pattern: #"(?i)<br\s*/?>"#, template: "\n")
         s = replaceRegex(s, pattern: #"(?i)</(div|p|tr)>"#, template: "\n")
@@ -451,6 +461,21 @@ public enum AppleNotesCodec {
         WorkbenchStorage.parseMarkdownImageLine(trimmed)
     }
 
+    public static func preservesLocalImages(from original: String, in candidate: String) -> Bool {
+        func references(_ body: String) -> [String] {
+            body.components(separatedBy: .newlines).compactMap { line in
+                guard let image = parseMarkdownImageLine(line.trimmingCharacters(in: .whitespaces)),
+                      !image.source.lowercased().hasPrefix("http:"),
+                      !image.source.lowercased().hasPrefix("https:") else { return nil }
+                return image.source
+            }
+        }
+        let counts = Dictionary(grouping: references(candidate), by: { $0 })
+        return Dictionary(grouping: references(original), by: { $0 }).allSatisfy {
+            (counts[$0.key]?.count ?? 0) >= $0.value.count
+        }
+    }
+
     private static func renderImageToAppleNotesHTML(alt: String, source: String, assetBaseDirectory: String?) -> String {
         let safeAlt = escapeHTML(alt.isEmpty ? "图片" : alt)
         let lower = source.lowercased()
@@ -505,7 +530,7 @@ public enum AppleNotesCodec {
         return nil
     }
 
-    private static func convertHTMLImagesToMarkdown(_ input: String) -> String {
+    private static func convertHTMLImagesToMarkdown(_ input: String, localImages: [String: String]) -> String {
         guard let regex = try? NSRegularExpression(pattern: #"(?is)<img\b[^>]*>"#) else { return input }
         let ns = input as NSString
         let matches = regex.matches(in: input, range: NSRange(location: 0, length: ns.length))
@@ -520,6 +545,8 @@ public enum AppleNotesCodec {
             let alt = extractHTMLAttribute("alt", from: tag) ?? "图片"
             if src.lowercased().hasPrefix("http://") || src.lowercased().hasPrefix("https://") {
                 out += "\n![\(alt)](\(src))\n"
+            } else if let original = localImages[src] {
+                out += "\n\(original)\n"
             } else if !src.isEmpty {
                 out += "\n[图片：\(alt)]\n"
             }

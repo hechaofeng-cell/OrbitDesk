@@ -179,7 +179,9 @@ struct AppleNotesCodecTests {
         #expect(html.contains("<img src=\"data:image/png;base64,"))
         #expect(html.contains("<img src=\"https://example.com/chart.png\""))
 
-        let pulled = AppleNotesCodec.appleNotesHTMLToMarkdown(html: html, fallbackTitle: "图文笔记")
+        let pulled = AppleNotesCodec.appleNotesHTMLToMarkdown(html: html, fallbackTitle: "图文笔记", localBody: md, assetBaseDirectory: wsDir.path)
+        #expect(AppleNotesCodec.preservesLocalImages(from: md, in: pulled.body))
+        #expect(!AppleNotesCodec.preservesLocalImages(from: md, in: "[图片]"))
         #expect(pulled.body.contains("![在线图](https://example.com/chart.png)"))
     }
 }

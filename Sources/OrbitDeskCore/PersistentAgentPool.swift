@@ -145,6 +145,13 @@ public actor PersistentAgentPool {
                 let nextCursor = (page["nextCursor"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 return AgentResult(models: models, threads: threads, cursor: nextCursor)
 
+            case .readQuota:
+                guard isCodex else { throw CoreError("仅支持 Codex 额度查询。") }
+                let data = try await sendRequest(method: "account/rateLimits/read", params: [:], timeoutSeconds: 20)
+                var result = AgentResult()
+                result.quota = try QuotaGroup.codex(data)
+                return result
+
             case .listModels:
                 guard isCodex else { return AgentResult(models: []) }
                 let catalog = try await sendRequest(method: "model/list", params: ["limit": 100], timeoutSeconds: 25)
@@ -417,8 +424,8 @@ public actor PersistentAgentPool {
                (params["sessionId"] as? String) == activeReplay,
                let update = params["update"] as? [String: Any],
                let kind = update["sessionUpdate"] as? String {
-                if kind == "tool_call", let title = update["title"] as? String, !title.isEmpty {
-                    replayHistory.append(ChatMessage(role: .tool, text: title))
+                if kind == "tool_call" || kind == "tool_call_update" {
+                    replayHistory.recordTool(ToolActivity.acp(update))
                     return
                 }
                 guard let content = update["content"] as? [String: Any],
@@ -553,7 +560,13 @@ public actor PersistentAgentPool {
         }
 
         do {
-            try await conn.startAndInitialize()
+            do {
+                try await conn.startAndInitialize()
+            } catch {
+                if connections[key] === conn { connections.removeValue(forKey: key) }
+                conn.close(reason: "初始化失败")
+                throw error
+            }
             return try await conn.execute(action: action)
         } catch {
             if conn.isClosed || error is TransportClosedError {
@@ -658,7 +671,8 @@ public actor PersistentAgentPool {
 
     private func reapIdleConnections() {
         let staleKeys = connections.compactMap { key, conn -> PoolKey? in
-            (conn.isClosed || conn.idleDuration >= idleTimeout) ? key : nil
+            guard !lockedKeys.contains(key) else { return nil }
+            return (conn.isClosed || conn.idleDuration >= idleTimeout) ? key : nil
         }
         for key in staleKeys {
             evict(key: key, reason: "空闲超时自动回收")

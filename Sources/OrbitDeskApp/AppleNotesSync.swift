@@ -146,7 +146,7 @@ final class AppleNotesSync {
             let currentLocal = model.notes.first(where: { $0.relativePath == path }) ?? note
             let remote = try await Self.fetchAppleNote(id: appleId)
 
-            guard !Task.isCancelled, model.unsavedNotePath != path, model.notes.contains(currentLocal) else { return }
+            guard !Task.isCancelled, model.unsavedNotePath != path, model.recoveredNoteDrafts[path] == nil, model.notes.contains(currentLocal) else { return }
             if !remote.found {
                 throw CoreError("关联的备忘录已不存在，已暂停同步。可取消关联后重新关联。")
             }
@@ -158,7 +158,10 @@ final class AppleNotesSync {
             let remoteHTML = remote.body ?? ""
             let remoteName = remote.name ?? currentLocal.title
             let remoteModified = remote.modifiedMs.map { Date(timeIntervalSince1970: $0 / 1000.0) } ?? Date()
-            let converted = AppleNotesCodec.appleNotesHTMLToMarkdown(html: remoteHTML, fallbackTitle: remoteName)
+            let converted = AppleNotesCodec.appleNotesHTMLToMarkdown(
+                html: remoteHTML, fallbackTitle: remoteName, localBody: currentLocal.body,
+                assetBaseDirectory: model.preferences.workspaceDirectory
+            )
 
             let decision = AppleNotesCodec.decideSync(
                 localTitle: currentLocal.title,
@@ -187,10 +190,7 @@ final class AppleNotesSync {
                     assetBaseDirectory: model.preferences.workspaceDirectory
                 )
                 let res = try await Self.updateAppleNote(id: appleId, htmlBody: html)
-                guard !Task.isCancelled, model.unsavedNotePath != path, model.notes.contains(currentLocal) else { return }
-                if res.locked == true {
-                    throw CoreError("备忘录已加密上锁，无法写入更新。")
-                }
+                guard !Task.isCancelled, model.unsavedNotePath != path, model.recoveredNoteDrafts[path] == nil, model.notes.contains(currentLocal) else { return }
                 let syncedDate = res.modifiedMs.map { Date(timeIntervalSince1970: $0 / 1000.0) } ?? Date()
                 var updated = currentLocal
                 updated.appleNoteSyncedAt = syncedDate
@@ -202,6 +202,9 @@ final class AppleNotesSync {
                 }
 
             case .pullFromAppleNotes:
+                guard AppleNotesCodec.preservesLocalImages(from: currentLocal.body, in: converted.body) else {
+                    throw CoreError("备忘录未保留本地图片引用，已暂停拉取以保护原笔记。请手动合并修改。")
+                }
                 var updated = currentLocal
                 updated.title = converted.title
                 updated.body = converted.body
@@ -224,7 +227,7 @@ final class AppleNotesSync {
                     assetBaseDirectory: model.preferences.workspaceDirectory
                 )
                 let res = try await Self.updateAppleNote(id: appleId, htmlBody: html)
-                guard !Task.isCancelled, model.unsavedNotePath != path, model.notes.contains(currentLocal) else { return }
+                guard !Task.isCancelled, model.unsavedNotePath != path, model.recoveredNoteDrafts[path] == nil, model.notes.contains(currentLocal) else { return }
                 let syncedDate = res.modifiedMs.map { Date(timeIntervalSince1970: $0 / 1000.0) } ?? Date()
                 var updated = currentLocal
                 updated.appleNoteSyncedAt = syncedDate
@@ -234,6 +237,9 @@ final class AppleNotesSync {
                 model.statusBanner = lastStatus
 
             case .conflictKeepRemoteAndSaveLocalCopy:
+                guard AppleNotesCodec.preservesLocalImages(from: currentLocal.body, in: converted.body) else {
+                    throw CoreError("备忘录未保留本地图片引用，已暂停拉取以保护原笔记。请手动合并修改。")
+                }
                 model.createConflictBackupNote(
                     baseTitle: "\(currentLocal.title)（本地冲突副本）",
                     folder: currentLocal.folder,
@@ -494,7 +500,10 @@ final class AppleNotesSync {
         }
         """
         let data = try await runJXA(script: script, args: [id, htmlFile.path])
-        return try JSONDecoder().decode(RemoteAppleNoteWriteResult.self, from: data)
+        let result = try JSONDecoder().decode(RemoteAppleNoteWriteResult.self, from: data)
+        guard result.found == true else { throw CoreError("关联的备忘录已不存在，已暂停同步。") }
+        guard result.locked == false else { throw CoreError("备忘录已上锁，无法写入更新。") }
+        return result
     }
 
     private static func revealAppleNote(id: String) async throws {
@@ -526,7 +535,7 @@ final class AppleNotesSync {
         try await Task.detached(priority: .userInitiated) {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-l", "JavaScript", "-e", script] + args
+            proc.arguments = ["-l", "JavaScript", "-e", script, "--"] + args
 
             let (outData, errData) = try BoundedProcess().run(proc, timeout: 90)
 

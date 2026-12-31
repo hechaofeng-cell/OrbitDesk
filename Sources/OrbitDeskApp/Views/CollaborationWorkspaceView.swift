@@ -655,6 +655,7 @@ struct CollaborationRoomView: View {
                         model.attachImageToCollabRoom(image, roomId: room.id)
                     }
                 )
+                .id(room.id)
                 .frame(height: min(max(editorHeight, 52), 200))
 
                 HStack(spacing: 8) {
@@ -820,6 +821,17 @@ private struct CollabMessageRow: View {
         participants.filter { $0.id != message.agentProfileId }
     }
 
+    private func segment(_ index: Int) -> String? {
+        guard message.toolOffsets.count == message.tools.count else {
+            return index == message.tools.count && !message.text.isEmpty ? message.text : nil
+        }
+        let bytes = message.text.utf8
+        let start = index == 0 ? 0 : message.toolOffsets[index - 1]
+        let end = index == message.tools.count ? bytes.count : message.toolOffsets[index]
+        guard start >= 0, start < end, end <= bytes.count else { return nil }
+        return String(decoding: bytes.dropFirst(start).prefix(end - start), as: UTF8.self)
+    }
+
     var body: some View {
         switch message.senderType {
         case .user:
@@ -850,8 +862,8 @@ private struct CollabMessageRow: View {
                         SelectableBubbleText(text: message.text)
                             .padding(.horizontal, 15)
                             .padding(.vertical, 10)
-                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.accentColor.opacity(isHighlighted ? 0.22 : 0.11)))
-                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.accentColor.opacity(isHighlighted ? 0.65 : 0.16), lineWidth: isHighlighted ? 1.4 : 0.75))
+                            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color.accentColor.opacity(isHighlighted ? 0.22 : 0.11)))
+                            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color.accentColor.opacity(isHighlighted ? 0.65 : 0), lineWidth: isHighlighted ? 1.4 : 0.75))
                             .animation(.easeOut(duration: 0.25), value: isHighlighted)
 
                         HStack(spacing: 10) {
@@ -883,7 +895,7 @@ private struct CollabMessageRow: View {
                             }
                         }
                         .padding(.trailing, 4)
-                        .opacity(hovered || copied ? 1 : 0.45)
+                        .opacity(hovered || copied ? 1 : 0)
                         .animation(.easeOut(duration: 0.15), value: hovered)
                     }
                 }
@@ -936,8 +948,15 @@ private struct CollabMessageRow: View {
                         .foregroundStyle(MacTheme.textTertiary)
                 }
 
-                if !message.tools.isEmpty {
-                    ToolGroupCard(commands: message.tools)
+                let project = room.host.isEmpty ? room.cwd : nil
+                ForEach(message.tools.indices, id: \.self) { index in
+                    if let text = segment(index) {
+                        RichMarkdownView(markdown: text, transcriptProject: project, onOpenFile: onOpenFile)
+                    }
+                    ToolActivityView(activity: message.activities.indices.contains(index) ? message.activities[index] :
+                                        ToolActivity(title: message.tools[index]),
+                                     project: project, onOpen: onOpenFile, live: message.isStreaming,
+                                     preview: index == message.tools.indices.last)
                 }
 
                 if !message.files.isEmpty {
@@ -948,8 +967,8 @@ private struct CollabMessageRow: View {
                     }
                 }
 
-                if !message.text.isEmpty {
-                    RichMarkdownView(markdown: message.text, onOpenFile: onOpenFile)
+                if let text = segment(message.tools.count) {
+                    RichMarkdownView(markdown: text, transcriptProject: project, onOpenFile: onOpenFile)
                 }
 
                 if let err = message.error, !err.isEmpty {
@@ -969,6 +988,7 @@ private struct CollabMessageRow: View {
                 }
 
                 // Footer: copy + one-click handoff to peer agents
+                if let usage = message.usage { ReplyUsageLine(usage: usage) }
                 if !message.isStreaming && !message.text.isEmpty {
                     HStack(spacing: 10) {
                         Button {

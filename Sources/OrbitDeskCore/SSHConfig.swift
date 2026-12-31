@@ -13,6 +13,7 @@ public struct SSHDestination: Equatable, Sendable {
 
 public enum SSHConfig {
     public static let remotePathExport =
+        #"if [ -n "${ZSH_VERSION:-}" ]; then setopt NONOMATCH; fi; "# +
         #"export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.volta/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; "# +
         #"if ! command -v node >/dev/null 2>&1; then for bin in "$HOME"/.nvm/versions/node/*/bin; do if [ -x "$bin/node" ]; then export PATH="$bin:$PATH"; fi; done; fi; "#
 
@@ -21,7 +22,7 @@ public enum SSHConfig {
         #"printf "\nORBITDESK_READY\t%s\t%s\t%s\t%s\n" "$HOME" "$(command -v codex 2>/dev/null || true)" "$(command -v agy 2>/dev/null || true)" "$([ -d "$HOME/.gemini/antigravity/conversations" ] && echo yes || true)"; exec cat >/dev/null"#
 
     public static let folderCommand =
-        #"IFS= read -r dir || exit 2; cd -P "$dir" 2>/dev/null || exit 3; "# +
+        #"if [ -n "${ZSH_VERSION:-}" ]; then setopt NONOMATCH; fi; IFS= read -r dir || exit 2; cd -P "$dir" 2>/dev/null || exit 3; "# +
         #"printf "ORBITDESK_DIR\000%s\000" "$PWD"; for item in ./*/; do [ -d "$item" ] || continue; printf "%s\000" "$item"; done"#
 
     private static let destinationRegex = try! NSRegularExpression(
@@ -163,6 +164,13 @@ public enum SSHConfig {
                 if !dirs.contains(part) { dirs.append(part) }
             }
         }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        dirs += [".npm-global/bin", ".volta/bin"].map { home.appendingPathComponent($0).path }
+        let nvm = home.appendingPathComponent(".nvm/versions/node")
+        let versions = (try? FileManager.default.contentsOfDirectory(atPath: nvm.path)) ?? []
+        for version in versions.sorted(by: { $0.localizedStandardCompare($1) == .orderedDescending }) where version.range(of: #"^v[0-9]+(?:\.[0-9]+){0,2}$"#, options: .regularExpression) != nil {
+            dirs.append(nvm.appendingPathComponent(version + "/bin").path)
+        }
         return dirs
     }
 
@@ -294,7 +302,7 @@ public enum SSHConfig {
                 proc.arguments = probeArgs
                 let outPipe = Pipe()
                 proc.standardOutput = outPipe
-                proc.standardError = Pipe()
+                proc.standardError = FileHandle.nullDevice
                 do {
                     try proc.run()
                     let data = outPipe.fileHandleForReading.readDataToEndOfFile()

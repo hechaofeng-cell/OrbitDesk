@@ -13,6 +13,22 @@ struct MainWorkspaceView: View {
         @Bindable var model = model
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView()
+                // The system toggle lives outside SidebarView's focus environment.
+                .toolbar(removing: .sidebarToggle)
+                .toolbar {
+                    ToolbarItem(placement: .navigation) {
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+                            }
+                        } label: {
+                            Label("切换侧边栏", systemImage: "sidebar.left")
+                        }
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .help("切换侧边栏")
+                    }
+                }
                 .workspaceEntrance(after: 0)
                 .navigationSplitViewColumnWidth(min: 246, ideal: 276, max: 360)
         } detail: {
@@ -50,6 +66,19 @@ struct MainWorkspaceView: View {
                     .padding(.top, 10)
                     .padding(.horizontal, 20)
                     .transition(.move(edge: .top).combined(with: .opacity))
+                } else if let host = model.autoConnectErrors.keys.sorted().first {
+                    HStack {
+                        Text("SSH · " + host + " · " + (model.autoConnectErrors[host] ?? "")).lineLimit(2)
+                        Button("关闭") { model.autoConnectErrors[host] = nil }
+                    }.padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                } else if !model.statusBanner.isEmpty {
+                    Text(model.statusBanner).lineLimit(2)
+                        .padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                        .allowsHitTesting(false)
+                        .task(id: model.statusBanner) {
+                            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                            model.statusBanner = ""
+                        }
                 }
             }
             .workspaceEntrance(after: 0.045)
@@ -444,7 +473,7 @@ private struct WorkspaceActions: View {
             if model.activeMode == .agent {
                 if let threadId = chat.threadId {
                     Button {
-                        let summary = ThreadSummary(id: threadId, title: chat.title, cwd: chat.cwd, updatedMs: 0, model: chat.model)
+                        let summary = ThreadSummary(id: threadId, title: chat.title, cwd: chat.cwd, updatedMs: 0, model: chat.model, sourceDataDir: chat.sourceDataDir)
                         model.openThread(summary, reload: true)
                     } label: {
                         Image(systemName: "arrow.clockwise")
@@ -455,7 +484,7 @@ private struct WorkspaceActions: View {
 
                     if model.target.agent == .codex && !ws.showArchived && !model.isCurrentTargetOffline {
                         Button {
-                            let summary = ThreadSummary(id: threadId, title: chat.title, cwd: chat.cwd, updatedMs: 0, model: chat.model)
+                            let summary = ThreadSummary(id: threadId, title: chat.title, cwd: chat.cwd, updatedMs: 0, model: chat.model, sourceDataDir: chat.sourceDataDir)
                             model.openThread(summary, fork: true)
                         } label: {
                             Label("分支", systemImage: "arrow.triangle.branch")
