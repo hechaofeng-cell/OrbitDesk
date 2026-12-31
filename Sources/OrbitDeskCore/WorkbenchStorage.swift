@@ -148,27 +148,69 @@ public enum WorkbenchStorage {
     // MARK: - Notes Disk Operations
 
     public static func loadAllNotes(workspacePath: String) throws -> [NoteItem] {
+        try loadNoteLibrary(workspacePath: workspacePath).notes
+    }
+
+    public static func createNoteFolder(_ input: String, workspacePath: String) throws -> String {
+        let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !name.hasPrefix("."), name != "全部", name != "根目录",
+              name.rangeOfCharacter(from: CharacterSet(charactersIn: "/:\\").union(.controlCharacters)) == nil else {
+            throw CoreError("请输入有效的单层文件夹名称，不能使用隐藏名称、路径分隔符、全部或根目录。")
+        }
+        try ensureWorkspaceDirectories(at: workspacePath)
+        let root = (workspacePath as NSString).appendingPathComponent("notes")
+        let url = try safeSubpath(baseDir: root, relPath: name)
+        guard !FileManager.default.fileExists(atPath: url.path) else { throw CoreError("该名称已存在。") }
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        return name
+    }
+
+    public static func moveNote(_ note: NoteItem, to folder: String, workspacePath: String) throws -> NoteItem {
+        try ensureWorkspaceDirectories(at: workspacePath)
+        let root = (workspacePath as NSString).appendingPathComponent("notes")
+        let source = try safeSubpath(baseDir: root, relPath: note.relativePath)
+        guard source.pathExtension.lowercased() == "md",
+              try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
+              folder.isEmpty || folder.components(separatedBy: "/").allSatisfy({ !$0.isEmpty && !$0.hasPrefix(".") }) else {
+            throw CoreError("无效的笔记或文件夹。")
+        }
+        var moved = note
+        moved.folder = folder
+        moved.relativePath = folder.isEmpty ? source.lastPathComponent : folder + "/" + source.lastPathComponent
+        let destination = try safeSubpath(baseDir: root, relPath: moved.relativePath)
+        guard !FileManager.default.fileExists(atPath: destination.path) else {
+            throw CoreError("目标文件夹内已有同名文件，未移动笔记。")
+        }
+        try FileManager.default.moveItem(at: source, to: destination)
+        return moved
+    }
+
+    public static func loadNoteLibrary(workspacePath: String) throws -> (notes: [NoteItem], folders: Set<String>) {
         try ensureWorkspaceDirectories(at: workspacePath)
         let fm = FileManager.default
         let notesRoot = (workspacePath as NSString).appendingPathComponent("notes")
         let rootURL = URL(fileURLWithPath: notesRoot)
         guard let enumerator = fm.enumerator(
             at: rootURL,
-            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) else {
-            return []
+            return ([], [])
         }
 
         var notes: [NoteItem] = []
+        var folders = Set<String>()
         let canonicalRoot = rootURL.standardizedFileURL.path
         for case let fileURL as URL in enumerator {
-            guard fileURL.pathExtension.lowercased() == "md" else { continue }
-            let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey])
-            guard vals?.isRegularFile == true else { continue }
+            let vals = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .contentModificationDateKey])
             let fullPath = fileURL.standardizedFileURL.path
             guard fullPath.hasPrefix(canonicalRoot + "/") else { continue }
             let rel = String(fullPath.dropFirst(canonicalRoot.count + 1))
+            if vals?.isDirectory == true {
+                folders.insert(rel)
+                continue
+            }
+            guard fileURL.pathExtension.lowercased() == "md", vals?.isRegularFile == true else { continue }
             if let raw = try? String(contentsOf: fileURL, encoding: .utf8) {
                 notes.append(parseMarkdownNote(raw: raw, relativePath: rel, fallbackDate: vals?.contentModificationDate ?? Date()))
             }
@@ -178,7 +220,7 @@ public enum WorkbenchStorage {
             if $0.pinned != $1.pinned { return $0.pinned && !$1.pinned }
             return $0.updatedAt > $1.updatedAt
         }
-        return notes
+        return (notes, folders)
     }
 
     public static func saveNote(_ note: NoteItem, workspacePath: String, preserveUpdatedAt: Bool = false) throws -> NoteItem {

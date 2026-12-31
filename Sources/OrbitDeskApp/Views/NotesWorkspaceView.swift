@@ -7,6 +7,9 @@ import UniformTypeIdentifiers
 struct NotesSidebarContent: View {
     @Environment(AppModel.self) private var model
 
+    @State private var showingNewFolder = false
+    @State private var folderName = ""
+
     var body: some View {
         @Bindable var model = model
         @Bindable var appleNotes = model.appleNotes
@@ -14,29 +17,53 @@ struct NotesSidebarContent: View {
 
         VStack(spacing: 0) {
             VStack(spacing: 6) {
-                Button {
-                    _ = model.createNewNote(folder: model.noteSelectedFolder ?? "")
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "doc.badge.plus")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(Color.accentColor)
-                            .frame(width: 16)
-                        Text("新建知识笔记")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(MacTheme.textPrimary)
-                        Spacer()
-                        Text("⇧⌘N")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(MacTheme.textTertiary)
+                HStack(spacing: 4) {
+                    Button {
+                        _ = model.createNewNote(folder: model.noteSelectedFolder ?? "")
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "doc.badge.plus")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                                .frame(width: 16)
+                            Text("新建知识笔记")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(MacTheme.textPrimary)
+                            Spacer()
+                            Text("⇧⌘N")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(MacTheme.textTertiary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5.5)
+                        .contentShape(Rectangle())
+                        .macHover(cornerRadius: 7)
+                        .pointingHandCursor()
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5.5)
-                    .contentShape(Rectangle())
-                    .macHover(cornerRadius: 7)
-                    .pointingHandCursor()
+                    .buttonStyle(SidebarPressStyle())
+
+                    Button {
+                        folderName = ""
+                        showingNewFolder = true
+                    } label: {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                            .macHover(cornerRadius: 7)
+                    }
+                    .buttonStyle(SidebarPressStyle())
+                    .disabled(!model.workbenchReady || model.loadingWorkbench)
+                    .help("新建文件夹")
+                    .accessibilityLabel("新建文件夹")
                 }
-                .buttonStyle(SidebarPressStyle())
+                .alert("新建文件夹", isPresented: $showingNewFolder) {
+                    TextField("文件夹名称", text: $folderName)
+                    Button("取消", role: .cancel) {}
+                    Button("创建") { model.createNoteFolder(folderName) }
+                        .disabled(folderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
 
                 // Apple Notes opt-in import & linked-notes sync bar
                 HStack(spacing: 6) {
@@ -117,12 +144,17 @@ struct NotesSidebarContent: View {
 
                 // Folder chips
                 if !model.noteFolders.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            folderChip(label: "全部", folder: nil)
-                            ForEach(model.noteFolders, id: \.self) { folder in
-                                folderChip(label: folder, folder: folder)
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 4) {
+                                folderChip(label: "全部", folder: nil).id("")
+                                ForEach(model.noteFolders, id: \.self) { folder in
+                                    folderChip(label: folder, folder: folder).id(folder)
+                                }
                             }
+                        }
+                        .onChange(of: model.noteSelectedFolder, initial: true) { _, folder in
+                            proxy.scrollTo(folder ?? "", anchor: .center)
                         }
                     }
                 }
@@ -202,6 +234,14 @@ struct NotesSidebarContent: View {
                                 updated.pinned.toggle()
                                 model.saveNote(updated)
                             }
+                            Menu("移动到文件夹") {
+                                Button("根目录") { model.moveNote(note, to: "") }
+                                    .disabled(note.folder.isEmpty)
+                                ForEach(model.noteFolders, id: \.self) { folder in
+                                    Button(folder) { model.moveNote(note, to: folder) }
+                                        .disabled(note.folder == folder)
+                                }
+                            }
                             Button("引用到 Agent 对话") {
                                 model.sendNoteToAgent(note)
                             }
@@ -256,7 +296,7 @@ struct NotesSidebarContent: View {
     private func folderChip(label: String, folder: String?) -> some View {
         let active = model.noteSelectedFolder == folder
         return Button {
-            model.noteSelectedFolder = folder
+            model.selectNoteFolder(folder)
         } label: {
             Text(label)
                 .font(.system(size: 11, weight: active ? .semibold : .regular))

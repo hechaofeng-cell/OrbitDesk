@@ -59,6 +59,8 @@ final class AppleNotesSync {
     }
 
     /// Schedules a debounced push/sync when the user saves edits to an already-linked note.
+    func hasPendingSave(_ path: String) -> Bool { pendingSaveTasks[path] != nil }
+
     func cancelPending() {
         for task in pendingSaveTasks.values { task.cancel() }
         pendingSaveTasks.removeAll()

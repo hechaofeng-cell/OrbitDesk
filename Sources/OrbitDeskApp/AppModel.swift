@@ -438,8 +438,8 @@ final class AppModel {
                 self?.createAfterLoad = nil
             }
             do {
-                let (loadedNotes, loadedTodos) = try await Task.detached(priority: .userInitiated) {
-                    let notes = try WorkbenchStorage.loadAllNotes(workspacePath: dir)
+                let ((loadedNotes, folders), loadedTodos) = try await Task.detached(priority: .userInitiated) {
+                    let notes = try WorkbenchStorage.loadNoteLibrary(workspacePath: dir)
                     let todos = try WorkbenchStorage.loadTodos(workspacePath: dir)
                     return (notes, todos)
                 }.value
@@ -453,6 +453,8 @@ final class AppModel {
                 }
                 self.workbenchReady = true
                 self.notes = loadedNotes
+                self.diskNoteFolders = folders
+                if let folder = self.noteSelectedFolder, !folders.contains(folder) { self.noteSelectedFolder = nil }
                 if let sel = self.selectedNotePath, !loadedNotes.contains(where: { $0.relativePath == sel }) {
                     self.selectedNotePath = loadedNotes.first?.relativePath
                 } else if self.selectedNotePath == nil {
@@ -478,8 +480,45 @@ final class AppModel {
         return notes.first { $0.relativePath == path }
     }
 
+    private var diskNoteFolders = Set<String>()
+
+    func selectNoteFolder(_ folder: String?) {
+        noteSelectedFolder = folder
+        if !filteredNotes.contains(where: { $0.relativePath == selectedNotePath }) {
+            selectedNotePath = filteredNotes.first?.relativePath
+        }
+    }
+
+    func createNoteFolder(_ name: String) {
+        guard workbenchReady, !loadingWorkbench else { return }
+        do {
+            let folder = try WorkbenchStorage.createNoteFolder(name, workspacePath: preferences.workspaceDirectory)
+            diskNoteFolders.insert(folder)
+            noteFilterText = ""
+            selectNoteFolder(folder)
+        } catch { globalError = "创建文件夹失败：\(error.localizedDescription)" }
+    }
+
+    func moveNote(_ note: NoteItem, to folder: String) {
+        guard workbenchReady, !loadingWorkbench, !appleNotes.isBusy,
+              !appleNotes.hasPendingSave(note.relativePath), unsavedNotePath != note.relativePath,
+              recoveredNoteDrafts[note.relativePath] == nil,
+              let index = notes.firstIndex(of: note) else {
+            globalError = "请先保存笔记并等待同步完成，再移动。"
+            return
+        }
+        do {
+            let moved = try WorkbenchStorage.moveNote(note, to: folder, workspacePath: preferences.workspaceDirectory)
+            notes[index] = moved
+            if selectedNotePath == note.relativePath {
+                selectedNotePath = moved.relativePath
+                if noteSelectedFolder != nil { noteSelectedFolder = folder.isEmpty ? nil : folder }
+            }
+        } catch { globalError = "移动笔记失败：\(error.localizedDescription)" }
+    }
+
     var noteFolders: [String] {
-        Array(Set(notes.map(\.folder).filter { !$0.isEmpty })).sorted()
+        diskNoteFolders.union(notes.map(\.folder).filter { !$0.isEmpty }).sorted()
     }
 
     var filteredNotes: [NoteItem] {
@@ -494,7 +533,8 @@ final class AppModel {
     }
 
     @discardableResult
-    func createNewNote(title: String = "未命名笔记", folder: String = "") -> NoteItem? {
+    func createNewNote(title: String = "未命名笔记", folder requestedFolder: String? = nil) -> NoteItem? {
+        let folder = requestedFolder ?? noteSelectedFolder ?? ""
         guard !loadingWorkbench else { return nil }
         guard workbenchReady else {
             createAfterLoad = (title, folder)
@@ -504,6 +544,9 @@ final class AppModel {
         do {
             let note = try WorkbenchStorage.createNote(title: title, folder: folder, workspacePath: preferences.workspaceDirectory)
             notes.insert(note, at: 0)
+            if !note.folder.isEmpty { diskNoteFolders.insert(note.folder) }
+            noteFilterText = ""
+            if noteSelectedFolder != note.folder { noteSelectedFolder = nil }
             sortNotes()
             selectedNotePath = note.relativePath
             activeMode = .notes
